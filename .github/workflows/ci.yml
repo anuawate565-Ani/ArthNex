@@ -73,7 +73,7 @@ jobs:
           psql -h 127.0.0.1 -p 5432 -U supabase_admin -d postgres -v ON_ERROR_STOP=1 -c \
             "ALTER TABLE auth.users ADD COLUMN IF NOT EXISTS email_confirmed_at timestamptz; ALTER TABLE auth.users ADD COLUMN IF NOT EXISTS is_anonymous boolean DEFAULT false;"
 
-      - name: Apply migrations 001 through 023
+      - name: Apply migrations 001 through 024
         env:
           PGPASSWORD: postgres_ci_disposable_only
         run: |
@@ -101,7 +101,8 @@ jobs:
             020_post_forensic_remediation.sql \
             021_three_way_match_hardening.sql \
             022_three_way_match_invoice_integrity.sql \
-            023_durable_ai_budgets.sql; do
+            023_durable_ai_budgets.sql \
+            024_service_role_explicit_grants.sql; do
             echo "Applying $m"
             psql -h 127.0.0.1 -p 5432 -U postgres -d postgres -v ON_ERROR_STOP=1 -q -f "supabase/migrations/$m"
           done
@@ -148,11 +149,12 @@ jobs:
             post_forensic_remediation_test.sql \
             three_way_match_hardening_test.sql \
             three_way_match_invoice_integrity_test.sql \
-            durable_ai_budgets_test.sql; do
+            durable_ai_budgets_test.sql \
+            service_role_grants_test.sql; do
             run_pgtap "$t"
           done
 
-      - name: Verify rollback and re-apply for 009 through 023 (DB-001 contract)
+      - name: Verify rollback and re-apply for 009 through 024 (DB-001 contract)
         env:
           PGPASSWORD: postgres_ci_disposable_only
         run: |
@@ -173,6 +175,7 @@ jobs:
           # DB-001: Forward migrations (including 019–022) are strictly once-only unless
           # rolled back first. Test rollback -> verify intact -> re-apply -> re-run pgTAP.
           for rb in \
+            024_service_role_explicit_grants_rollback.sql \
             022_three_way_match_invoice_integrity_rollback.sql \
             021_three_way_match_hardening_rollback.sql \
             020_post_forensic_remediation_rollback.sql \
@@ -204,7 +207,8 @@ jobs:
             020_post_forensic_remediation.sql \
             021_three_way_match_hardening.sql \
             022_three_way_match_invoice_integrity.sql \
-            023_durable_ai_budgets.sql; do
+            023_durable_ai_budgets.sql \
+            024_service_role_explicit_grants.sql; do
             psql -h 127.0.0.1 -p 5432 -U postgres -d postgres -v ON_ERROR_STOP=1 -q -f "supabase/migrations/$m"
           done
           for t in \
@@ -222,7 +226,8 @@ jobs:
             post_forensic_remediation_test.sql \
             three_way_match_hardening_test.sql \
             three_way_match_invoice_integrity_test.sql \
-            durable_ai_budgets_test.sql; do
+            durable_ai_budgets_test.sql \
+            service_role_grants_test.sql; do
             run_pgtap "$t"
           done
 

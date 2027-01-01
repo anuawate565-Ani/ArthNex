@@ -1,6 +1,6 @@
 # ArthNex — Complete Release File Manifest
 
-This manifest enumerates every required runtime module, component, API route, test suite, migration, rollback script, script, and config file for ArthNex (`001`–`022`).
+This manifest enumerates every required runtime module, component, API route, test suite, migration, rollback script, script, and config file for ArthNex (`001`–`024`).
 
 > Note: Optional browser QA artifacts under `qa-evidence/` are preserved as audit evidence and are **not** required for runtime builds or clean-checkout deployments.
 
@@ -30,6 +30,7 @@ Verify disk existence, manifest completeness, CI coverage, and Git tracking stat
 - `ARTHANEX_HYBRID_AI_V3_FINAL_QA_REPORT.md`
 - `ARTHANEX_V4_FINAL_PRE_DEPLOYMENT_ACCEPTANCE_REPORT.md`
 - `ARTHANEX_V4_1_ACCEPTANCE_REPORT.md`
+- `ARTHANEX_V5_HOSTED_SUPABASE_ACCEPTANCE_REPORT.md`
 - `scripts/check-release-files.mjs`
 - `scripts/check-tap.mjs`
 
@@ -224,6 +225,8 @@ Verify disk existence, manifest completeness, CI coverage, and Git tracking stat
 - `supabase/migrations/022_three_way_match_invoice_integrity_rollback.sql`
 - `supabase/migrations/023_durable_ai_budgets.sql`
 - `supabase/migrations/023_durable_ai_budgets_rollback.sql`
+- `supabase/migrations/024_service_role_explicit_grants.sql`
+- `supabase/migrations/024_service_role_explicit_grants_rollback.sql`
 
 ## SQL pgTAP Suites
 
@@ -243,6 +246,7 @@ Verify disk existence, manifest completeness, CI coverage, and Git tracking stat
 - `supabase/tests/r3_hardening_test.sql`
 - `supabase/tests/rls_test.sql`
 - `supabase/tests/seed_gst_components_test.sql`
+- `supabase/tests/service_role_grants_test.sql`
 - `supabase/tests/targeted_remediation_test.sql`
 - `supabase/tests/user_workspace_provisioning_test.sql`
 - `supabase/tests/verified_email_enforcement_test.sql`
