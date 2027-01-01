@@ -125,7 +125,7 @@ Apply **strictly in numeric order** (exclude `*_rollback.sql` scripts) to a fres
 - `001`–`002`: Core tables, RBI rates, Sec. 2(b)/15 triggers, tenant-scoped RLS & sandbox RPCs
 - `003`–`004`: Fail-closed company INSERT, immutable flags, atomic UUID alert claim tokens
 - `005`–`009`: POs, line items, payments, evidence, discrepancies, duplicate/PO/audit guards
-- `010`–`015`: Notification retry queue, GST component columns, distributed rate limit, lifecycle guards, synthetic demo GST seed
+- `010`–`015`: Notification retry queue (`010_notification_retry_queue.sql`), GST component columns, distributed rate limit, lifecycle guards, synthetic demo GST seed
 - `016`–`019`: Verified-email workspace provisioning, non-negative GST checks, Decision Desk (`cash_inputs`, `goods_receipts`, `workspace_audit`, `DEMO-100`)
 - `020`–`022`: Durable three-way match (`three_way_match_allocations`, line-level integrity, `request_id` idempotency, atomic PO binding)
 - `023_durable_ai_budgets.sql`: Atomic cross-instance AI usage budgets & concurrency leases
@@ -182,4 +182,4 @@ Never commit real credentials. Full template: [.env.example](.env.example).
 - **Runtime AI Providers Used by ArthNex:** **Groq** (`openai/gpt-oss-120b` / `openai/gpt-oss-20b`) and **Google Gemini** (`gemini-3.1-flash-lite`) power optional read-only Copilot synthesis and registered-user invoice extraction; all financial math, deadlines, and optimization remain strictly deterministic TypeScript/PostgreSQL logic.
 - **Development AI Assistance:** AI coding assistants were used during security remediation, test generation, documentation drafting, and release QA; all code changes, migrations, and live checks were verified via automated tests, pgTAP, CI, and live production probes.
 - **License & Original Authorship Attribution:** [MIT License](LICENSE) — original baseline (`3f51bba`..`3a113cd`) **Copyright (c) 2026 Sahil Gunjite** (preserved verbatim per MIT License terms). Subsequent security hardening, migrations `003`–`024`, least-privilege hosted Supabase grants, isolated per-visitor Judge Demo, Decision Desk, durable three-way matching, Hybrid AI Copilot V3–V4.1 with durable budgets, live Vercel + Supabase Mumbai deployment, test suites, CI, and release documentation maintained by **Aniruddha Raghunath Awate** (`anuawate565-Ani`).
-- **Audit & Demo Reports:** `ARTHANEX_V6_FINAL_LIVE_ACCEPTANCE_REPORT.md`, `ARTHANEX_V6_DEMO_RECORDING_GUIDE.md`, and `ARTHANEX_V6_FINAL_SUBMISSION_CHECKLIST.md` (local sanitized release documentation).
+- **Audit & Demo Reports:** See [RELEASE_READINESS.md](RELEASE_READINESS.md) for historical release readiness notes, plus local sanitized V6.0 docs (`ARTHANEX_V6_FINAL_LIVE_ACCEPTANCE_REPORT.md`, `ARTHANEX_V6_DEMO_RECORDING_GUIDE.md`, and `ARTHANEX_V6_FINAL_SUBMISSION_CHECKLIST.md`).
