@@ -17,4 +17,5 @@ regexes = [
   '''your-brevo-api-key''',
   '''your-random-cron-secret''',
   '''postgres_(?:ci|disposable)_only''',
+  '''gsk_secret_12345''',
 ]
