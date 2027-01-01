@@ -1,11 +1,36 @@
+import { isConfirmedDuplicate } from "./invoicePolicy.ts";
+import { CalculationInputError } from "./parserTypes.ts";
+import { computeInvoiceBalance, getAsOfPaidDate } from "./paymentLedger.ts";
 import type {
   AllocationCategory,
   InterestBreakdown,
   Invoice,
   InvoiceAllocation,
   RbiBankRate,
+  RbiRateStatus,
   TaxRegime,
 } from "./types";
+
+function assertPositiveInvoicePrincipal(rawAmount: unknown): number {
+  if (
+    rawAmount === null ||
+    rawAmount === undefined ||
+    (typeof rawAmount === "string" && rawAmount.trim() === "")
+  ) {
+    throw new CalculationInputError(
+      "INVALID_PRINCIPAL",
+      "Invoice principal is missing; ordinary invoice amount must be > 0."
+    );
+  }
+  const amount = typeof rawAmount === "number" ? rawAmount : Number(rawAmount);
+  if (!Number.isFinite(amount) || amount <= 0) {
+    throw new CalculationInputError(
+      "INVALID_PRINCIPAL",
+      "Invalid invoice principal: ordinary invoice amount must be a finite positive number (> 0)."
+    );
+  }
+  return amount;
+}
 
 export const DEFAULT_DEMO_AS_OF_DATE = "2027-03-23";
 
@@ -28,18 +53,22 @@ export function getFyEndDate(asOfDate: string): string {
   return `${fyEndYear}-03-31`;
 }
 
+export interface ResolvedRbiBankRate {
+  status: RbiRateStatus;
+  ratePercent: number | null;
+  effectiveFrom: string | null;
+  sourceUrl: string | null;
+  isOverride: boolean;
+}
+
 export function resolveRbiBankRate(
   rates: RbiBankRate[],
   asOfDate: string,
   overrideRate: number | null
-): {
-  ratePercent: number;
-  effectiveFrom: string | null;
-  sourceUrl: string | null;
-  isOverride: boolean;
-} {
+): ResolvedRbiBankRate {
   if (overrideRate !== null && Number.isFinite(overrideRate) && overrideRate > 0) {
     return {
+      status: "override",
       ratePercent: overrideRate,
       effectiveFrom: null,
       sourceUrl: "Manual Scenario Override",
@@ -47,36 +76,106 @@ export function resolveRbiBankRate(
     };
   }
 
-  const sorted = [...rates].sort((a, b) =>
-    b.effective_from.localeCompare(a.effective_from)
-  );
-  const match =
-    sorted.find(
+  // AUD-M-02 / R3-M-01: Strictly select only VERIFIED rates whose effective window
+  // covers `asOfDate`. Return explicit `status: "unavailable"` with `ratePercent: null`
+  // when no verified rate applies — never a misleading 0 sentinel or stale fallback.
+  const match = [...rates]
+    .filter(
       (r) =>
+        r.verification_status === "VERIFIED" &&
+        Number.isFinite(Number(r.rate_percent)) &&
+        Number(r.rate_percent) > 0 &&
         r.effective_from <= asOfDate &&
         (r.effective_to === null || r.effective_to >= asOfDate)
-    ) ?? sorted[0];
+    )
+    .sort((a, b) => b.effective_from.localeCompare(a.effective_from))[0];
+
+  if (!match) {
+    return {
+      status: "unavailable",
+      ratePercent: null,
+      effectiveFrom: null,
+      sourceUrl: null,
+      isOverride: false,
+    };
+  }
 
   return {
-    ratePercent: match?.rate_percent ?? 6.25,
-    effectiveFrom: match?.effective_from ?? "2026-12-04",
-    sourceUrl: match?.source_url ?? "https://www.rbi.org.in",
+    status: "verified",
+    ratePercent: Number(match.rate_percent),
+    effectiveFrom: match.effective_from,
+    sourceUrl: match.source_url,
     isOverride: false,
   };
 }
 
-function compoundMonthlyRests(
-  principal: number,
-  annualNominalPercent: number,
-  days: number
+// Scenario convention v1: effective payments at start of day, 30-day rests,
+// nominal annual / 360. Capitalize only at a rest, round half-up to paise.
+// Stop on a settled principal while retaining accrued interest.
+// AUD-FIN-01: When `cutoffDate` is provided and `includeScheduledFuturePayments`
+// is false (the default), payments and reversals strictly after `cutoffDate`
+// are excluded so future-dated settlements never silently reduce historical
+// accrual or default projected interest.
+function datedAccrual(
+  invoice: Invoice,
+  days: number,
+  annualPercent: number,
+  cutoffDate?: string,
+  includeScheduledFuturePayments = false
 ): number {
-  if (principal <= 0 || annualNominalPercent <= 0 || days <= 0) return 0;
-  const monthlyRate = annualNominalPercent / 100 / 12;
-  const fullMonths = Math.floor(days / 30);
-  const remainderDays = days % 30;
-  const factor =
-    Math.pow(1 + monthlyRate, fullMonths) * (1 + monthlyRate * (remainderDays / 30));
-  return Math.round(principal * (factor - 1) * 100) / 100;
+  const start = invoice.interest_commencement_date!;
+  const changes = new Map<number, number>();
+  const add = (date: string, paise: number) => {
+    const day = Math.max(0, diffDaysIso(start, date));
+    changes.set(day, (changes.get(day) ?? 0) + paise);
+  };
+  const respectCutoff = Boolean(cutoffDate) && !includeScheduledFuturePayments;
+  const rows = invoice.payments ?? [];
+  for (const row of rows) {
+    if (respectCutoff && row.payment_date > cutoffDate!) {
+      continue;
+    }
+    if (row.status === "Confirmed" || (row.status === "Reversed" && row.reversed_on)) {
+      const value = Math.round(Number(row.amount) * 100);
+      add(row.payment_date, -value);
+      if (row.status === "Reversed" && row.reversed_on) {
+        if (!respectCutoff || row.reversed_on <= cutoffDate!) {
+          add(row.reversed_on, value);
+        }
+      }
+    }
+  }
+  if (!rows.length && invoice.paid_date) {
+    if (!respectCutoff || invoice.paid_date <= cutoffDate!) {
+      add(
+        invoice.paid_date,
+        -Math.round(Number(invoice.paid_amount || invoice.amount) * 100)
+      );
+    }
+  }
+  let principal = BigInt(Math.round(Number(invoice.amount) * 100));
+  let capitalized = 0n;
+  let numerator = 0n;
+  const denominator = 360000000n; // annual percent in ten-thousandths, 360 days, percent to fraction
+  const rate = BigInt(Math.round(annualPercent * 10000));
+  const boundaries = new Set([
+    0,
+    days,
+    ...Array.from(changes.keys()).filter((day) => day < days),
+  ]);
+  for (let rest = 30; rest < days; rest += 30) boundaries.add(rest);
+  const ordered = [...boundaries].sort((a, b) => a - b);
+  for (let n = 0; n + 1 < ordered.length; n++) {
+    const day = ordered[n];
+    if (day && day % 30 === 0) {
+      capitalized += (numerator + denominator / 2n) / denominator;
+      numerator = 0n;
+    }
+    principal += BigInt(changes.get(day) ?? 0);
+    if (principal > 0n)
+      numerator += (principal + capitalized) * rate * BigInt(ordered[n + 1] - day);
+  }
+  return Number(capitalized + (numerator + denominator / 2n) / denominator) / 100;
 }
 
 export function computeSection16Interest(params: {
@@ -84,14 +183,41 @@ export function computeSection16Interest(params: {
   rbiRates: RbiBankRate[];
   rbiOverrideRate: number | null;
   asOfDate: string;
+  includeScheduledFuturePayments?: boolean;
 }): InterestBreakdown {
-  const { invoice, rbiRates, rbiOverrideRate, asOfDate } = params;
+  const {
+    invoice,
+    rbiRates,
+    rbiOverrideRate,
+    asOfDate,
+    includeScheduledFuturePayments = false,
+  } = params;
+  assertPositiveInvoicePrincipal(invoice.amount);
   const rateAnchorDate = invoice.interest_commencement_date ?? asOfDate;
   const resolved = resolveRbiBankRate(rbiRates, rateAnchorDate, rbiOverrideRate);
 
-  const nominalAnnual = Number((resolved.ratePercent * 3).toFixed(4));
-  const monthlyRate = nominalAnnual / 100 / 12;
-  const effectiveAnnual = Number(((Math.pow(1 + monthlyRate, 12) - 1) * 100).toFixed(4));
+  const hasRate = resolved.status !== "unavailable" && resolved.ratePercent !== null;
+  const nominalAnnual = hasRate ? Number((resolved.ratePercent! * 3).toFixed(4)) : null;
+  const effectiveAnnual =
+    nominalAnnual !== null
+      ? Number(((Math.pow(1 + nominalAnnual / 100 / 12, 12) - 1) * 100).toFixed(4))
+      : null;
+
+  if (isConfirmedDuplicate(invoice)) {
+    return {
+      actualAccruedInterest: hasRate ? 0 : null,
+      projectedInterest: hasRate ? 0 : null,
+      totalEstimatedInterest: hasRate ? 0 : null,
+      nominalAnnualRatePercent: nominalAnnual,
+      effectiveAnnualizedRatePercent: effectiveAnnual,
+      activeRbiRatePercent: resolved.ratePercent,
+      rateStatus: resolved.status,
+      rateEffectiveFrom: resolved.effectiveFrom,
+      rateSourceUrl: resolved.sourceUrl,
+      isOverride: resolved.isOverride,
+      daysOverdue: 0,
+    };
+  }
 
   const tier = invoice.vendor?.enterprise_tier;
   const activity = invoice.vendor?.activity_type;
@@ -103,12 +229,13 @@ export function computeSection16Interest(params: {
 
   if (!isMseSec16Covered || !invoice.interest_commencement_date) {
     return {
-      actualAccruedInterest: 0,
-      projectedInterest: 0,
-      totalEstimatedInterest: 0,
+      actualAccruedInterest: hasRate ? 0 : null,
+      projectedInterest: hasRate ? 0 : null,
+      totalEstimatedInterest: hasRate ? 0 : null,
       nominalAnnualRatePercent: nominalAnnual,
       effectiveAnnualizedRatePercent: effectiveAnnual,
       activeRbiRatePercent: resolved.ratePercent,
+      rateStatus: resolved.status,
       rateEffectiveFrom: resolved.effectiveFrom,
       rateSourceUrl: resolved.sourceUrl,
       isOverride: resolved.isOverride,
@@ -116,28 +243,61 @@ export function computeSection16Interest(params: {
     };
   }
 
+  // DEF-03 / ARB-H1: Evaluate settlement strictly as of `asOfDate` so a future payment
+  // never hides an invoice's historical overdue/projection status on an earlier cutoff.
+  const balanceAsOf = computeInvoiceBalance(invoice, invoice.payments, asOfDate);
+  const asOfPaid = getAsOfPaidDate(invoice, invoice.payments, asOfDate);
   const actualEndDate =
-    invoice.status === "Paid" && invoice.paid_date ? invoice.paid_date : asOfDate;
+    balanceAsOf.isFullyPaid && asOfPaid && asOfPaid < asOfDate ? asOfPaid : asOfDate;
   const actualDays = Math.max(
     0,
     diffDaysIso(invoice.interest_commencement_date, actualEndDate) +
       (actualEndDate >= invoice.interest_commencement_date ? 1 : 0)
   );
+  const horizonEnd = addDaysIso(asOfDate, 30);
+  const isUnpaidPending =
+    invoice.status !== "Disputed" && balanceAsOf.outstandingAmount > 0;
+  const horizonDays = isUnpaidPending
+    ? Math.max(
+        0,
+        diffDaysIso(invoice.interest_commencement_date, horizonEnd) +
+          (horizonEnd >= invoice.interest_commencement_date ? 1 : 0)
+      )
+    : 0;
 
-  const actualAccrued = compoundMonthlyRests(invoice.amount, nominalAnnual, actualDays);
+  // R3-M-01: Never compute or report ₹0 interest when no verified/override RBI rate exists
+  // for an overdue accrual period (or a pending projection window with > 0 days).
+  if (!hasRate || nominalAnnual === null) {
+    const actualUnavailable = actualDays > 0;
+    const projectedUnavailable = isUnpaidPending && horizonDays > 0;
+    return {
+      actualAccruedInterest: actualUnavailable ? null : 0,
+      projectedInterest: projectedUnavailable ? null : 0,
+      totalEstimatedInterest: actualUnavailable || projectedUnavailable ? null : 0,
+      nominalAnnualRatePercent: null,
+      effectiveAnnualizedRatePercent: null,
+      activeRbiRatePercent: null,
+      rateStatus: "unavailable",
+      rateEffectiveFrom: null,
+      rateSourceUrl: null,
+      isOverride: false,
+      daysOverdue: actualDays,
+    };
+  }
+
+  // Historical accrual strictly excludes events after `asOfDate`.
+  const actualAccrued = datedAccrual(invoice, actualDays, nominalAnnual, asOfDate, false);
 
   let projectedOnly = 0;
-  if (invoice.status === "Pending") {
-    const horizonEnd = addDaysIso(asOfDate, 30);
-    const horizonDays = Math.max(
-      0,
-      diffDaysIso(invoice.interest_commencement_date, horizonEnd) +
-        (horizonEnd >= invoice.interest_commencement_date ? 1 : 0)
-    );
-    const totalHorizonInterest = compoundMonthlyRests(
-      invoice.amount,
+  if (isUnpaidPending) {
+    // Default projection excludes future-dated confirmed payments/reversals after
+    // `asOfDate` unless explicitly opted into a scheduled-payment scenario.
+    const totalHorizonInterest = datedAccrual(
+      invoice,
+      horizonDays,
       nominalAnnual,
-      horizonDays
+      asOfDate,
+      includeScheduledFuturePayments
     );
     projectedOnly = Math.max(
       0,
@@ -152,6 +312,7 @@ export function computeSection16Interest(params: {
     nominalAnnualRatePercent: nominalAnnual,
     effectiveAnnualizedRatePercent: effectiveAnnual,
     activeRbiRatePercent: resolved.ratePercent,
+    rateStatus: resolved.status,
     rateEffectiveFrom: resolved.effectiveFrom,
     rateSourceUrl: resolved.sourceUrl,
     isOverride: resolved.isOverride,
@@ -206,6 +367,9 @@ export function solveZeroOneKnapsack(
   candidates: Array<{ id: string; amount: number; taxImpact: number; deadline: string }>,
   budget: number
 ): Set<string> {
+  for (const c of candidates) {
+    assertPositiveInvoicePrincipal(c.amount);
+  }
   if (budget <= 0 || candidates.length === 0) return new Set();
 
   const items: KnapsackItem[] = [...candidates]
@@ -298,15 +462,17 @@ export interface ArbitrageSummary {
   totalPayables: number;
   cashAllocated: number;
   cashRemaining: number;
+  unfundedPrincipal: number;
   estimatedTaxImpactProtected: number;
   unfundedTaxExposure: number;
   workingCapitalPreserved: number;
-  actualAccruedInterestTotal: number;
-  projectedInterestTotal: number;
-  totalEstimatedInterestExposure: number;
-  activeRbiRatePercent: number;
-  nominalSec16RatePercent: number;
-  effectiveSec16RatePercent: number;
+  actualAccruedInterestTotal: number | null;
+  projectedInterestTotal: number | null;
+  totalEstimatedInterestExposure: number | null;
+  rateStatus: RbiRateStatus;
+  activeRbiRatePercent: number | null;
+  nominalSec16RatePercent: number | null;
+  effectiveSec16RatePercent: number | null;
   rateEffectiveFrom: string | null;
   rateSourceUrl: string | null;
   isRbiOverride: boolean;
@@ -320,6 +486,7 @@ export function runLiquidityArbitrage(params: {
   rbiRates: RbiBankRate[];
   rbiOverrideRate: number | null;
   asOfDate?: string;
+  includeScheduledFuturePayments?: boolean;
 }): ArbitrageSummary {
   const asOfDate = params.asOfDate ?? DEFAULT_DEMO_AS_OF_DATE;
   const fyEndDate = getFyEndDate(asOfDate);
@@ -335,16 +502,26 @@ export function runLiquidityArbitrage(params: {
   }> = [];
 
   for (const inv of params.invoices) {
+    assertPositiveInvoicePrincipal(inv.amount);
+    if (isConfirmedDuplicate(inv)) {
+      continue;
+    }
+    const outstanding = computeInvoiceBalance(
+      inv,
+      inv.payments,
+      asOfDate
+    ).outstandingAmount;
     if (
-      inv.status === "Pending" &&
+      inv.status !== "Disputed" &&
+      outstanding > 0 &&
       inv.vendor?.is_43bh_eligible === true &&
       inv.final_statutory_payment_deadline &&
       inv.final_statutory_payment_deadline <= fyEndDate
     ) {
       preFyEligible.push({
         id: inv.id,
-        amount: Number(inv.amount),
-        taxImpact: Math.round(Number(inv.amount) * taxFactor * 100) / 100,
+        amount: outstanding,
+        taxImpact: Math.round(outstanding * taxFactor * 100) / 100,
         deadline: inv.final_statutory_payment_deadline,
       });
     }
@@ -358,40 +535,72 @@ export function runLiquidityArbitrage(params: {
   const allocations: Record<string, InvoiceAllocation> = {};
   let totalPayables = 0;
   let cashAllocated = 0;
+  let unfundedPrincipal = 0;
   let estimatedTaxImpactProtected = 0;
   let unfundedTaxExposure = 0;
   let workingCapitalPreserved = 0;
   let actualAccruedInterestTotal = 0;
   let projectedInterestTotal = 0;
+  let actualInterestUnavailable = false;
+  let projectedInterestUnavailable = false;
 
   for (const inv of params.invoices) {
-    const amount = Number(inv.amount);
-    if (inv.status !== "Paid") {
-      totalPayables += amount;
-    }
-
+    assertPositiveInvoicePrincipal(inv.amount);
     const interest = computeSection16Interest({
       invoice: inv,
       rbiRates: params.rbiRates,
       rbiOverrideRate: params.rbiOverrideRate,
       asOfDate,
+      includeScheduledFuturePayments: params.includeScheduledFuturePayments,
     });
-    actualAccruedInterestTotal += interest.actualAccruedInterest;
-    projectedInterestTotal += interest.projectedInterest;
 
-    const taxImpact = Math.round(amount * taxFactor * 100) / 100;
+    if (isConfirmedDuplicate(inv)) {
+      allocations[inv.id] = {
+        invoiceId: inv.id,
+        category: "Duplicate",
+        reason:
+          "Confirmed duplicate invoice; excluded from payable & tax exposure totals.",
+        estimatedTaxImpact: 0,
+        interest,
+        funded: false,
+      };
+      continue;
+    }
+
+    const outstanding = computeInvoiceBalance(
+      inv,
+      inv.payments,
+      asOfDate
+    ).outstandingAmount;
+    if (outstanding > 0) {
+      totalPayables += outstanding;
+    }
+
+    if (interest.actualAccruedInterest === null) {
+      actualInterestUnavailable = true;
+    } else {
+      actualAccruedInterestTotal += interest.actualAccruedInterest;
+    }
+    if (interest.projectedInterest === null) {
+      projectedInterestUnavailable = true;
+    } else {
+      projectedInterestTotal += interest.projectedInterest;
+    }
+
+    const taxImpact = Math.round(outstanding * taxFactor * 100) / 100;
     let category: AllocationCategory;
     let reason: string;
     let funded = false;
 
-    if (inv.status === "Paid") {
+    if (outstanding <= 0) {
+      const asOfPaidDate = getAsOfPaidDate(inv, inv.payments, asOfDate);
       category = "Paid";
-      reason = `Settled on ${inv.paid_date ?? "recorded date"}. Deduction preserved in year of actual payment.`;
+      reason = `Settled on ${asOfPaidDate ?? "recorded date"}. Deduction preserved in year of actual payment.`;
     } else if (inv.status === "Disputed") {
       category = "Disputed";
       reason =
         "Timely Sec. 2(b) written defect objection pending supplier removal; statutory clock paused.";
-      workingCapitalPreserved += amount;
+      workingCapitalPreserved += outstanding;
     } else {
       const eligibility = inv.vendor?.supplier_eligibility_status;
       if (eligibility === "Not_Eligible") {
@@ -399,7 +608,7 @@ export function runLiquidityArbitrage(params: {
         reason =
           inv.vendor?.eligibility_reason ??
           `Exempt from ${regimeProvision}; settle per commercial terms to preserve FY-end cash.`;
-        workingCapitalPreserved += amount;
+        workingCapitalPreserved += outstanding;
       } else if (
         eligibility === "Pending_Verification" ||
         eligibility === "Historical_Status_Review" ||
@@ -409,23 +618,24 @@ export function runLiquidityArbitrage(params: {
         reason =
           inv.vendor?.eligibility_reason ??
           "Udyam verification or historical status check required before allocating scarce cash.";
-        workingCapitalPreserved += amount;
+        workingCapitalPreserved += outstanding;
       } else if (
         inv.final_statutory_payment_deadline &&
         inv.final_statutory_payment_deadline > fyEndDate
       ) {
         category = "Safe to Defer";
         reason = `Statutory deadline ${inv.final_statutory_payment_deadline} falls after ${fyEndDate}; paying on time in April/May preserves ${regimeProvision} deduction.`;
-        workingCapitalPreserved += amount;
+        workingCapitalPreserved += outstanding;
       } else if (fundedIds.has(inv.id)) {
         category = "Pay Now";
         reason = `Selected by 0/1 Knapsack: protects ${regimeProvision} deduction before ${inv.final_statutory_payment_deadline} (${fyEndDate} cutoff).`;
         funded = true;
-        cashAllocated += amount;
+        cashAllocated += outstanding;
         estimatedTaxImpactProtected += taxImpact;
       } else {
         category = "Unfunded Risk";
         reason = `Insufficient cash budget before ${fyEndDate}; unpaid past ${inv.final_statutory_payment_deadline} defers deduction under ${regimeProvision}.`;
+        unfundedPrincipal += outstanding;
         unfundedTaxExposure += taxImpact;
       }
     }
@@ -452,10 +662,32 @@ export function runLiquidityArbitrage(params: {
     asOfDate,
     params.rbiOverrideRate
   );
-  const nominalRate = Number((activeRate.ratePercent * 3).toFixed(4));
-  const effectiveRate = Number(
-    ((Math.pow(1 + nominalRate / 100 / 12, 12) - 1) * 100).toFixed(4)
-  );
+  const hasActiveRate =
+    activeRate.status !== "unavailable" && activeRate.ratePercent !== null;
+  const nominalRate = hasActiveRate
+    ? Number((activeRate.ratePercent! * 3).toFixed(4))
+    : null;
+  const effectiveRate =
+    nominalRate !== null
+      ? Number(((Math.pow(1 + nominalRate / 100 / 12, 12) - 1) * 100).toFixed(4))
+      : null;
+  // DEF-03: Only mark portfolio totals unavailable when an invoice actually
+  // requires a rate that is missing (or when the portfolio is empty and no active
+  // rate exists for asOfDate). Do not wipe valid invoice-anchor accrued totals
+  // merely because asOfDate itself lacks a rate.
+  const emptyWithoutRate = params.invoices.length === 0 && !hasActiveRate;
+  const resolvedActualTotal =
+    actualInterestUnavailable || emptyWithoutRate
+      ? null
+      : Math.round(actualAccruedInterestTotal * 100) / 100;
+  const resolvedProjectedTotal =
+    projectedInterestUnavailable || emptyWithoutRate
+      ? null
+      : Math.round(projectedInterestTotal * 100) / 100;
+  const resolvedExposureTotal =
+    resolvedActualTotal === null || resolvedProjectedTotal === null
+      ? null
+      : Math.round((resolvedActualTotal + resolvedProjectedTotal) * 100) / 100;
 
   return {
     allocations,
@@ -467,13 +699,14 @@ export function runLiquidityArbitrage(params: {
       0,
       Math.round((params.availableCashBudget - cashAllocated) * 100) / 100
     ),
+    unfundedPrincipal: Math.round(unfundedPrincipal * 100) / 100,
     estimatedTaxImpactProtected: Math.round(estimatedTaxImpactProtected * 100) / 100,
     unfundedTaxExposure: Math.round(unfundedTaxExposure * 100) / 100,
     workingCapitalPreserved: Math.round(workingCapitalPreserved * 100) / 100,
-    actualAccruedInterestTotal: Math.round(actualAccruedInterestTotal * 100) / 100,
-    projectedInterestTotal: Math.round(projectedInterestTotal * 100) / 100,
-    totalEstimatedInterestExposure:
-      Math.round((actualAccruedInterestTotal + projectedInterestTotal) * 100) / 100,
+    actualAccruedInterestTotal: resolvedActualTotal,
+    projectedInterestTotal: resolvedProjectedTotal,
+    totalEstimatedInterestExposure: resolvedExposureTotal,
+    rateStatus: activeRate.status,
     activeRbiRatePercent: activeRate.ratePercent,
     nominalSec16RatePercent: nominalRate,
     effectiveSec16RatePercent: effectiveRate,

@@ -1,5 +1,7 @@
 import { diffDaysIso } from "./arbitrage.ts";
 import { formatInr } from "./formatters.ts";
+import { isConfirmedDuplicate } from "./invoicePolicy.ts";
+import { resolveHistoricalInvoiceStatus } from "./paymentLedger.ts";
 import type { Invoice } from "./types.ts";
 
 export function formatCompactLakhs(val: number): string {
@@ -13,13 +15,20 @@ export function getInvoiceStatusPill(
   inv: Invoice,
   asOfDate: string
 ): { label: string; cls: string } {
-  if (inv.status === "Paid") {
+  if (isConfirmedDuplicate(inv)) {
+    return {
+      label: "CONFIRMED DUPLICATE",
+      cls: "bg-rose-500/15 text-rose-300 ring-1 ring-rose-500/35",
+    };
+  }
+  const asOfStatus = resolveHistoricalInvoiceStatus(inv, inv.payments, asOfDate);
+  if (asOfStatus === "Paid") {
     return {
       label: "Paid",
       cls: "bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200/70",
     };
   }
-  if (inv.status === "Disputed") {
+  if (asOfStatus === "Disputed") {
     return {
       label: "Disputed",
       cls: "bg-blue-50 text-[#1864F2] ring-1 ring-blue-200/70",

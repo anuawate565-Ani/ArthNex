@@ -1,8 +1,18 @@
 "use client";
 
 import dynamic from "next/dynamic";
+import { useRouter } from "next/navigation";
+import { DecisionDesk } from "@/components/DecisionDesk";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, CheckCircle2, Plus } from "lucide-react";
+import {
+  type AccountType,
+  type DashboardSessionState,
+  deriveDashboardSessionState,
+  evaluateInvoiceExtractionAccess,
+  resolveSessionTransitionAction,
+  sanitizeWorkspaceNameFallback,
+} from "@/lib/authConfig";
 import { DashboardView } from "@/components/DashboardView";
 import { FloatingSandboxPill } from "@/components/FloatingSandboxPill";
 import { type NavTab, SidebarNav } from "@/components/SidebarNav";
@@ -14,6 +24,14 @@ const AddInvoiceDrawer = dynamic(
 );
 const AlertPreviewModal = dynamic(
   () => import("@/components/AlertPreviewModal").then((m) => m.AlertPreviewModal),
+  { ssr: false }
+);
+const AssistantView = dynamic(
+  () => import("@/components/AssistantView").then((m) => m.AssistantView),
+  { ssr: false }
+);
+const HelpCenterView = dynamic(
+  () => import("@/components/HelpCenterView").then((m) => m.HelpCenterView),
   { ssr: false }
 );
 const ComplianceReportsView = dynamic(
@@ -32,6 +50,10 @@ const LiquidityOptimizer = dynamic(
   () => import("@/components/LiquidityOptimizer").then((m) => m.LiquidityOptimizer),
   { ssr: false }
 );
+const PurchaseOrdersView = dynamic(
+  () => import("@/components/PurchaseOrdersView").then((m) => m.PurchaseOrdersView),
+  { ssr: false }
+);
 const QualityDisputeModal = dynamic(
   () => import("@/components/QualityDisputeModal").then((m) => m.QualityDisputeModal),
   { ssr: false }
@@ -45,31 +67,75 @@ const VendorsView = dynamic(
   { ssr: false }
 );
 import {
+  type ArbitrageSummary,
   DEFAULT_DEMO_AS_OF_DATE,
   diffDaysIso,
+  getFyEndDate,
   runLiquidityArbitrage,
 } from "@/lib/arbitrage";
+import { getFinancialYearForRegime } from "@/lib/financialYear";
 import {
+  buildFinancialReportCsv,
   buildForm3CdClause22AuditNote,
   buildFormMsme1Csv,
+  type ReportExportKind,
   triggerTextDownload,
 } from "@/lib/exports";
+import { evaluateInvoiceDiscrepancies } from "@/lib/discrepancyEngine";
+import { detectDuplicateInvoices } from "@/lib/duplicateDetection";
+import { SaveInvoiceError } from "@/lib/invoicePersistence";
+import {
+  assertInvoiceFinancialMutationAllowed,
+  CROSS_VENDOR_PO_LINK_ERROR_MSG,
+  isActiveFinancialInvoice,
+  resolveCompanyVendorDeterministic,
+} from "@/lib/invoicePolicy";
 import {
   DEMO_COMPANY_ID,
   ensureJudgeSandbox,
   loadWorkspaceSnapshot,
   resetJudgeSandboxWorkspace,
 } from "@/lib/judgeAuth";
-import { getSupabaseClient } from "@/lib/supabaseClient";
+import { matchInvoiceToPurchaseOrder } from "@/lib/poMatching";
+import {
+  assertMutationAffectedRow,
+  buildVendorContextForIntake,
+  resolveClonedDiscrepancyId,
+  resolveClonedPaymentId,
+} from "@/lib/sandboxMapping";
+import { getSupabaseClient, setTabEphemeralSessionMode } from "@/lib/supabaseClient";
 import type {
   Company,
+  DiscrepancyStatus,
+  DuplicateStatus,
+  EvidenceType,
   Invoice,
+  InvoiceDiscrepancy,
+  InvoicePayment,
+  PaymentMode,
+  PurchaseOrder,
   RbiBankRate,
   TaxRegime,
+  Vendor,
   VerifiedInvoiceSubmission,
 } from "@/lib/types";
 
+function toSafeUiError(err: unknown, fallback: string): string {
+  if (err instanceof SaveInvoiceError) return err.message;
+  if (!(err instanceof Error)) return fallback;
+  const msg = err.message;
+  if (
+    /Sec\. 2\(b\)|overpayment|Session expired|exceeds remaining|Invoice #|Vendor Name|Confirmed duplicate|Cross-vendor PO/i.test(
+      msg
+    )
+  ) {
+    return msg;
+  }
+  return fallback;
+}
+
 export default function DashboardPage() {
+  const router = useRouter();
   const [activeTab, setActiveTab] = useState<NavTab>("dashboard");
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
@@ -80,15 +146,32 @@ export default function DashboardPage() {
     return () => clearTimeout(t);
   }, [searchQuery]);
 
+  const [authUserId, setAuthUserId] = useState<string | null>(null);
+  const [authUserEmail, setAuthUserEmail] = useState<string | null>(null);
+  const [authUserName, setAuthUserName] = useState<string | null>(null);
+  const [authChecked, setAuthChecked] = useState(false);
+  const [isDemoAccount, setIsDemoAccount] = useState(false);
+  const [authAccountType, setAuthAccountType] = useState<AccountType>("unknown");
+  const [authEmailConfirmed, setAuthEmailConfirmed] = useState(false);
+
   const [company, setCompany] = useState<Company | null>(null);
   const [invoices, setInvoices] = useState<Invoice[]>([]);
+  const [purchaseOrders, setPurchaseOrders] = useState<PurchaseOrder[]>([]);
   const [rbiRates, setRbiRates] = useState<RbiBankRate[]>([]);
   const [loading, setLoading] = useState(true);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
+  const [toastTone, setToastTone] = useState<"success" | "warning">("success");
+  const pendingPayment = useRef<{ signature: string; id: string } | null>(null);
+  const saveInFlightRef = useRef(false);
+  const snapshotRequest = useRef(0);
+  const workspaceSyncSeqRef = useRef(0);
+  const sessionSnapshotRef = useRef<DashboardSessionState>(
+    deriveDashboardSessionState(null)
+  );
 
   // Interactive optimizer state
-  const [availableCashBudget, setAvailableCashBudget] = useState<number>(1300000);
+  const [availableCashBudget, setAvailableCashBudget] = useState<number>(0);
   const [taxSlabRate, setTaxSlabRate] = useState<number>(25.168);
   const [taxRegime, setTaxRegime] = useState<TaxRegime>("ITA_2025_37_2_G");
   const [rbiOverrideRate, setRbiOverrideRate] = useState<number | null>(null);
@@ -101,21 +184,24 @@ export default function DashboardPage() {
   const [disputeModalOpen, setDisputeModalOpen] = useState(false);
   const [disputeTargetInvoice, setDisputeTargetInvoice] = useState<Invoice | null>(null);
   const [alertsOpen, setAlertsOpen] = useState(false);
-  const [alertSending, setAlertSending] = useState(false);
   const [sandboxBusy, setSandboxBusy] = useState(false);
   const [actionBusy, setActionBusy] = useState(false);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const showToast = useCallback((msg: string) => {
-    setToastMsg(msg);
-    if (toastTimerRef.current) {
-      clearTimeout(toastTimerRef.current);
-    }
-    toastTimerRef.current = setTimeout(() => {
-      setToastMsg((prev) => (prev === msg ? null : prev));
-      toastTimerRef.current = null;
-    }, 4500);
-  }, []);
+  const showToast = useCallback(
+    (msg: string, tone: "success" | "warning" = "success") => {
+      setToastTone(tone);
+      setToastMsg(msg);
+      if (toastTimerRef.current) {
+        clearTimeout(toastTimerRef.current);
+      }
+      toastTimerRef.current = setTimeout(() => {
+        setToastMsg((prev) => (prev === msg ? null : prev));
+        toastTimerRef.current = null;
+      }, 4500);
+    },
+    []
+  );
 
   useEffect(() => {
     return () => {
@@ -128,16 +214,42 @@ export default function DashboardPage() {
     try {
       await fn();
     } catch (err) {
-      setErrorBanner(
-        err instanceof Error ? err.message : "Failed to complete workspace action."
-      );
+      setErrorBanner(toSafeUiError(err, "Failed to complete workspace action."));
     }
   }, []);
 
   const refreshWorkspace = useCallback(async (targetCompanyId: string) => {
+    const request = ++snapshotRequest.current;
+    const generation = workspaceSyncSeqRef.current;
+    const identity = sessionSnapshotRef.current;
     const snap = await loadWorkspaceSnapshot(targetCompanyId);
-    setCompany(snap.company);
+    if (
+      request !== snapshotRequest.current ||
+      generation !== workspaceSyncSeqRef.current ||
+      snap.company.owner_id !== identity.userId ||
+      !identity.userId
+    )
+      return;
+    sessionStorage.setItem("arthnex_workspace_" + identity.userId, snap.company.id);
+    setCompany((prev) => {
+      // H1: Only reset asOfDate when switching to a different company (or initial load),
+      // preserving the user's custom asOfDate across mutations in the same workspace.
+      if (!prev || prev.id !== snap.company.id) {
+        setAsOfDate(
+          snap.company.is_sandbox
+            ? getFinancialYearForRegime(snap.company.tax_regime).defaultAsOfDate
+            : new Intl.DateTimeFormat("en-CA", {
+                timeZone: "Asia/Kolkata",
+                year: "numeric",
+                month: "2-digit",
+                day: "2-digit",
+              }).format(new Date())
+        );
+      }
+      return snap.company;
+    });
     setInvoices(snap.invoices);
+    setPurchaseOrders(snap.purchaseOrders);
     setRbiRates(snap.rbiRates);
     setAvailableCashBudget(Number(snap.company.available_cash_budget));
     setTaxSlabRate(Number(snap.company.tax_slab_rate));
@@ -151,69 +263,296 @@ export default function DashboardPage() {
 
   useEffect(() => {
     let active = true;
-    (async () => {
-      try {
-        const supabase = getSupabaseClient();
-        const { data: sessionData } = await supabase.auth.getSession();
-        let initialCompanyId = DEMO_COMPANY_ID;
+    const supabase = getSupabaseClient();
 
-        if (sessionData.session) {
-          const { data: existingSandbox } = await supabase
+    const clearSessionUiState = (redirectToLogin: boolean) => {
+      workspaceSyncSeqRef.current += 1;
+      sessionSnapshotRef.current = deriveDashboardSessionState(null);
+      setAddDrawerOpen(false);
+      setSelectedInvoiceId(null);
+      setAlertsOpen(false);
+      setDisputeModalOpen(false);
+      setDisputeTargetInvoice(null);
+      setSimulatorDrawerOpen(false);
+      setAuthUserId(null);
+      setAuthUserEmail(null);
+      setAuthUserName(null);
+      setIsDemoAccount(false);
+      setAuthAccountType("unknown");
+      setAuthEmailConfirmed(false);
+      setCompany(null);
+      setInvoices([]);
+      setPurchaseOrders([]);
+      setErrorBanner(null);
+      setAuthChecked(true);
+      setLoading(false);
+      if (redirectToLogin) {
+        router.replace("/login");
+      }
+    };
+
+    const syncSessionAndWorkspace = async (
+      session: { user: Parameters<typeof deriveDashboardSessionState>[0] } | null,
+      forceInitialLoad = false
+    ) => {
+      const nextSnap = deriveDashboardSessionState(session?.user ?? null);
+      const prevSnap = sessionSnapshotRef.current;
+      const transition = resolveSessionTransitionAction(prevSnap, nextSnap);
+
+      if (transition.signedOut || !session) {
+        clearSessionUiState(true);
+        return;
+      }
+
+      sessionSnapshotRef.current = nextSnap;
+      setAuthUserId(nextSnap.userId);
+      setAuthUserEmail(nextSnap.email);
+      setAuthUserName(nextSnap.fullName);
+      setIsDemoAccount(nextSnap.accountType === "anonymous");
+      setAuthAccountType(nextSnap.accountType);
+      setAuthEmailConfirmed(nextSnap.emailConfirmed);
+      setAuthChecked(true);
+
+      if (
+        transition.resetDrawer ||
+        (prevSnap.emailConfirmed && !nextSnap.emailConfirmed)
+      ) {
+        setAddDrawerOpen(false);
+        setSelectedInvoiceId(null);
+        setAlertsOpen(false);
+        setDisputeModalOpen(false);
+        setDisputeTargetInvoice(null);
+        setSimulatorDrawerOpen(false);
+        setCompany(null);
+        setInvoices([]);
+        setPurchaseOrders([]);
+      }
+
+      if (!forceInitialLoad && !transition.reloadWorkspace) {
+        return;
+      }
+
+      const seq = ++workspaceSyncSeqRef.current;
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      if (!active || seq !== workspaceSyncSeqRef.current) return;
+      setLoading(true);
+      setErrorBanner(null);
+      try {
+        // P2-01: Unknown / malformed account type fails closed without seeding sandbox
+        // or provisioning a production workspace.
+        if (
+          nextSnap.accountType === "unknown" ||
+          (nextSnap.accountType === "registered" && !nextSnap.emailConfirmed)
+        ) {
+          throw new Error(
+            "Unable to verify your account type. Please sign out and sign in again."
+          );
+        }
+
+        let targetCompanyId: string | null = null;
+        if (nextSnap.accountType === "anonymous") {
+          const { data: seededId, error: seedErr } =
+            await supabase.rpc("seed_judge_sandbox");
+          if (seedErr || !seededId) {
+            throw new Error(
+              seedErr?.message ?? "Failed to initialize isolated Judge Demo workspace."
+            );
+          }
+          targetCompanyId = String(seededId);
+        } else {
+          const selectedId = sessionStorage.getItem(
+            "arthnex_workspace_" + nextSnap.userId
+          );
+          let ownedQuery = supabase
             .from("companies")
             .select("id")
-            .eq("owner_id", sessionData.session.user.id)
-            .eq("is_sandbox", true)
+            .eq("owner_id", nextSnap.userId!);
+          ownedQuery = selectedId
+            ? ownedQuery.eq("id", selectedId)
+            : ownedQuery.eq("is_sandbox", false);
+          const { data: existingProd, error: selectionError } = await ownedQuery
+            .order("created_at", { ascending: true })
             .limit(1)
             .maybeSingle();
 
-          if (existingSandbox?.id) {
-            initialCompanyId = existingSandbox.id;
+          if (selectionError || (selectedId && !existingProd))
+            throw new Error("Selected workspace unavailable.");
+          if (existingProd?.id) {
+            targetCompanyId = String(existingProd.id);
+          } else {
+            const meta = ((session.user as { user_metadata?: unknown }).user_metadata ??
+              {}) as Record<string, unknown>;
+            const pendingCompanyName =
+              typeof meta.company_name === "string" && meta.company_name.trim()
+                ? meta.company_name.trim()
+                : null;
+            const fallbackName = sanitizeWorkspaceNameFallback(
+              pendingCompanyName,
+              nextSnap.fullName
+            );
+            const { data: provisionedId, error: provErr } = await supabase.rpc(
+              "provision_user_workspace",
+              { p_company_name: fallbackName }
+            );
+            if (provErr || !provisionedId) {
+              throw new Error(
+                provErr?.message?.includes("provision_user_workspace")
+                  ? "Workspace provisioning requires migration 016/017 to be applied on this database. Contact the administrator or launch an isolated Judge Demo session."
+                  : (provErr?.message ??
+                      "Failed to provision your isolated company workspace.")
+              );
+            }
+            targetCompanyId = String(provisionedId);
           }
         }
 
-        if (active) {
-          await refreshWorkspace(initialCompanyId);
+        if (!active || seq !== workspaceSyncSeqRef.current) return;
+        if (targetCompanyId) {
+          await refreshWorkspace(targetCompanyId);
         }
       } catch (err) {
-        if (active) {
+        if (active && seq === workspaceSyncSeqRef.current) {
           setErrorBanner(
             err instanceof Error ? err.message : "Failed to load compliance workspace."
           );
         }
       } finally {
-        if (active) setLoading(false);
+        if (active && seq === workspaceSyncSeqRef.current) {
+          setLoading(false);
+        }
+      }
+    };
+
+    const { data: authListener } = supabase.auth.onAuthStateChange((event, session) => {
+      if (!active) return;
+      if (event === "SIGNED_OUT" || !session) {
+        clearSessionUiState(true);
+        return;
+      }
+      // P2-02: Synchronize permissions, identity, drawer, and workspace whenever ANY
+      // auth transition occurs (including account switching or email verification).
+      void syncSessionAndWorkspace(session, false);
+    });
+
+    (async () => {
+      try {
+        const { data: sessionData, error: sessionErr } = await supabase.auth.getSession();
+        let session = sessionData.session;
+
+        if (session?.expires_at && session.expires_at * 1000 < Date.now() + 60_000) {
+          const { data: refreshed } = await supabase.auth.refreshSession();
+          session = refreshed.session ?? null;
+        }
+
+        if (sessionErr || !session) {
+          if (active) clearSessionUiState(true);
+          return;
+        }
+
+        await syncSessionAndWorkspace(session, true);
+      } catch (err) {
+        if (active) {
+          setErrorBanner(
+            err instanceof Error ? err.message : "Failed to load compliance workspace."
+          );
+          setLoading(false);
+        }
       }
     })();
     return () => {
       active = false;
+      workspaceSyncSeqRef.current++;
+      authListener.subscription.unsubscribe();
     };
-  }, [refreshWorkspace]);
+  }, [refreshWorkspace, router]);
+
+  const handleSignOut = useCallback(async () => {
+    try {
+      const supabase = getSupabaseClient();
+      await supabase.auth.signOut({ scope: "local" });
+    } catch {
+      // ignore network errors during local session cleanup
+    } finally {
+      workspaceSyncSeqRef.current += 1;
+      sessionSnapshotRef.current = deriveDashboardSessionState(null);
+      setTabEphemeralSessionMode(false);
+      setAddDrawerOpen(false);
+      setSelectedInvoiceId(null);
+      setAlertsOpen(false);
+      setDisputeModalOpen(false);
+      setDisputeTargetInvoice(null);
+      setSimulatorDrawerOpen(false);
+      setCompany(null);
+      setInvoices([]);
+      setPurchaseOrders([]);
+      setAuthUserId(null);
+      setAuthUserEmail(null);
+      setAuthUserName(null);
+      setIsDemoAccount(false);
+      setAuthAccountType("unknown");
+      setAuthEmailConfirmed(false);
+      router.replace("/login");
+    }
+  }, [router]);
 
   const isSandboxActive = Boolean(company?.is_sandbox);
+  const { allowed: canUseExtraction, reason: extractionAccessReason } =
+    evaluateInvoiceExtractionAccess({
+      userId: authUserId,
+      isAnonymous:
+        authAccountType === "anonymous"
+          ? true
+          : authAccountType === "registered"
+            ? false
+            : null,
+      accountType: authAccountType,
+      emailConfirmed: authEmailConfirmed,
+      companyId: company?.id,
+      companyOwnerId: company?.owner_id,
+      companyIsSandbox: company?.is_sandbox,
+      allowAnonymousDemoSimulation: true,
+    });
 
   const ensureEditableSandbox = useCallback(async () => {
-    const wasSandbox = Boolean(company?.is_sandbox && company.id !== DEMO_COMPANY_ID);
-    if (!wasSandbox) setSandboxBusy(true);
+    // Verified users already working inside their own non-sandbox company stay inside it
+    if (
+      company &&
+      company.id !== DEMO_COMPANY_ID &&
+      company.owner_id !== null &&
+      authUserId !== null &&
+      company.owner_id === authUserId
+    ) {
+      const supabase = getSupabaseClient();
+      const { data: sessionData } = await supabase.auth.getSession();
+      const accessToken = sessionData.session?.access_token;
+      if (
+        !accessToken ||
+        sessionData.session?.user.id !== company.owner_id ||
+        !canUseExtraction
+      ) {
+        throw new Error("Session expired. Reinitialize your sandbox.");
+      }
+      return { companyId: company.id, accessToken };
+    }
+
+    throw new Error("Open an authorized workspace first.");
+  }, [authUserId, company, canUseExtraction]);
+
+  const handleLaunchSandbox = async () => {
+    setErrorBanner(null);
+    setSandboxBusy(true);
     try {
       const res = await ensureJudgeSandbox();
       if (res.companyId !== company?.id) {
         await refreshWorkspace(res.companyId);
-        showToast("Editable Judge Sandbox activated (Isolated RLS).");
+        showToast("Switched to isolated Judge Demo Sandbox.");
       }
-      return { companyId: res.companyId, accessToken: res.accessToken };
-    } finally {
-      if (!wasSandbox) setSandboxBusy(false);
-    }
-  }, [company, refreshWorkspace, showToast]);
-
-  const handleLaunchSandbox = async () => {
-    setErrorBanner(null);
-    try {
-      await ensureEditableSandbox();
     } catch (err) {
       setErrorBanner(
         err instanceof Error ? err.message : "Failed to launch judge sandbox."
       );
+    } finally {
+      setSandboxBusy(false);
     }
   };
 
@@ -237,11 +576,25 @@ export default function DashboardPage() {
 
   const persistCompanyPatch = useCallback(
     async (patch: Partial<Company>) => {
-      if (!company?.is_sandbox) return;
+      if (
+        !company ||
+        company.id === DEMO_COMPANY_ID ||
+        !company.owner_id ||
+        company.owner_id !== authUserId
+      ) {
+        return;
+      }
       const supabase = getSupabaseClient();
-      await supabase.from("companies").update(patch).eq("id", company.id);
+      const { error } = await supabase
+        .from("companies")
+        .update(patch)
+        .eq("id", company.id)
+        .eq("owner_id", authUserId);
+      if (error) {
+        setErrorBanner("Could not persist updated workspace configuration.");
+      }
     },
-    [company]
+    [authUserId, company]
   );
 
   const handleBudgetChange = (val: number) => {
@@ -254,12 +607,23 @@ export default function DashboardPage() {
     void persistCompanyPatch({ tax_slab_rate: val });
   };
 
+  const handleAsOfDateChange = (nextDate: string) => {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(nextDate)) return;
+    setAsOfDate(nextDate);
+  };
+
   const handleTaxRegimeChange = (regime: TaxRegime) => {
+    const fyConfig = getFinancialYearForRegime(regime);
     setTaxRegime(regime);
+    if (isSandboxActive) handleAsOfDateChange(fyConfig.defaultAsOfDate);
     void persistCompanyPatch({ tax_regime: regime });
   };
 
   const handleRbiOverrideChange = (val: number | null) => {
+    if (val !== null && (!Number.isFinite(val) || val <= 0 || val >= 1000)) {
+      setErrorBanner("Enter a positive rate below 1,000%.");
+      return;
+    }
     setRbiOverrideRate(val);
     void persistCompanyPatch({ rbi_bank_rate_override: val });
   };
@@ -275,31 +639,69 @@ export default function DashboardPage() {
     );
   }, [invoices, debouncedSearchQuery]);
 
-  const summary = useMemo(
-    () =>
-      runLiquidityArbitrage({
-        invoices,
-        availableCashBudget,
-        taxSlabRate,
-        taxRegime,
-        rbiRates,
-        rbiOverrideRate,
-        asOfDate,
-      }),
-    [
-      invoices,
-      availableCashBudget,
-      taxSlabRate,
-      taxRegime,
-      rbiRates,
-      rbiOverrideRate,
-      asOfDate,
-    ]
-  );
+  const arbitrageResult = useMemo((): {
+    summary: ArbitrageSummary;
+    error: string | null;
+  } => {
+    try {
+      return {
+        summary: runLiquidityArbitrage({
+          invoices,
+          availableCashBudget,
+          taxSlabRate,
+          taxRegime,
+          rbiRates,
+          rbiOverrideRate,
+          asOfDate,
+        }),
+        error: null,
+      };
+    } catch (err) {
+      return {
+        summary: {
+          allocations: {},
+          fyEndDate: getFyEndDate(asOfDate),
+          taxRegime,
+          totalPayables: 0,
+          cashAllocated: 0,
+          cashRemaining: Math.max(0, availableCashBudget),
+          unfundedPrincipal: 0,
+          estimatedTaxImpactProtected: 0,
+          unfundedTaxExposure: 0,
+          workingCapitalPreserved: 0,
+          actualAccruedInterestTotal: null,
+          projectedInterestTotal: null,
+          totalEstimatedInterestExposure: null,
+          rateStatus: "unavailable",
+          activeRbiRatePercent: null,
+          nominalSec16RatePercent: null,
+          effectiveSec16RatePercent: null,
+          rateEffectiveFrom: null,
+          rateSourceUrl: null,
+          isRbiOverride: false,
+        },
+        error:
+          err instanceof Error
+            ? err.message
+            : "Unable to compute arbitrage summary because one or more invoice records are invalid.",
+      };
+    }
+  }, [
+    invoices,
+    availableCashBudget,
+    taxSlabRate,
+    taxRegime,
+    rbiRates,
+    rbiOverrideRate,
+    asOfDate,
+  ]);
+  const summary = arbitrageResult.summary;
+  const arbitrageError = arbitrageResult.error;
 
   const alertCount = useMemo(() => {
     return invoices.filter((inv) => {
       if (
+        !isActiveFinancialInvoice(inv) ||
         inv.status !== "Pending" ||
         !inv.vendor?.is_43bh_eligible ||
         !inv.final_statutory_payment_deadline
@@ -324,17 +726,63 @@ export default function DashboardPage() {
   ): Promise<string> => {
     if (targetCompanyId === origInvoice.company_id) return origInvoice.id;
     const supabase = getSupabaseClient();
-    const { data } = await supabase
+    const { data, error } = await supabase
       .from("invoices")
-      .select("id")
+      .select("id, amount, delivery_date, duplicate_status, vendor:vendors(name)")
       .eq("company_id", targetCompanyId)
-      .eq("invoice_number", origInvoice.invoice_number)
-      .limit(1)
-      .maybeSingle();
-    if (!data?.id) {
+      .eq("invoice_number", origInvoice.invoice_number);
+    if (error) throw new Error(error.message);
+    const rows = (data ?? []) as Array<{
+      id: string;
+      amount: number;
+      delivery_date: string;
+      duplicate_status?: string;
+      vendor?: { name?: string } | Array<{ name?: string }> | null;
+    }>;
+    if (rows.length === 0) {
       throw new Error("Could not locate cloned invoice in sandbox.");
     }
-    return data.id;
+    if (rows.length === 1) return rows[0].id;
+
+    const origVendorName = (origInvoice.vendor?.name ?? "").trim().toLowerCase();
+    const exactMatch = rows.find((r) => {
+      const rVendor = Array.isArray(r.vendor) ? r.vendor[0]?.name : r.vendor?.name;
+      const sameVendor =
+        !origVendorName || (rVendor ?? "").trim().toLowerCase() === origVendorName;
+      const sameAmt = Math.abs(Number(r.amount) - Number(origInvoice.amount)) <= 0.01;
+      const sameDate = r.delivery_date === origInvoice.delivery_date;
+      const sameDup =
+        (r.duplicate_status ?? "none") === (origInvoice.duplicate_status ?? "none");
+      return sameVendor && sameAmt && sameDate && sameDup;
+    });
+    if (!exactMatch) {
+      throw new Error(
+        `Multiple cloned invoices share #${origInvoice.invoice_number}; refusing ambiguous lookup.`
+      );
+    }
+    return exactMatch.id;
+  };
+
+  const assertRemoteInvoiceNotDuplicate = async (
+    companyId: string,
+    invoiceId: string,
+    actionLabel: string
+  ) => {
+    const supabase = getSupabaseClient();
+    const { data: liveRow, error: liveErr } = await supabase
+      .from("invoices")
+      .select("duplicate_status")
+      .eq("id", invoiceId)
+      .eq("company_id", companyId)
+      .maybeSingle();
+    if (liveErr) throw new Error(liveErr.message);
+    if (!liveRow) {
+      throw new Error("Target invoice not found in workspace.");
+    }
+    assertInvoiceFinancialMutationAllowed(
+      { duplicate_status: liveRow.duplicate_status },
+      actionLabel
+    );
   };
 
   const handleLogObjection = async (
@@ -342,10 +790,16 @@ export default function DashboardPage() {
     objectionDate: string,
     reason: string
   ) => {
+    assertInvoiceFinancialMutationAllowed(invoice, "Log defect objection");
     setActionBusy(true);
     try {
       const ctx = await ensureEditableSandbox();
       const targetInvId = await findInvoiceTargetId(ctx.companyId, invoice);
+      await assertRemoteInvoiceNotDuplicate(
+        ctx.companyId,
+        targetInvId,
+        "Log defect objection"
+      );
       const supabase = getSupabaseClient();
 
       const { error } = await supabase.from("defect_objections").insert({
@@ -372,25 +826,38 @@ export default function DashboardPage() {
       const targetInvId = await findInvoiceTargetId(ctx.companyId, invoice);
       const supabase = getSupabaseClient();
 
-      const { data: openRows } = await supabase
+      const { data: openRows, error: findErr } = await supabase
         .from("defect_objections")
         .select("id")
         .eq("company_id", ctx.companyId)
         .eq("invoice_id", targetInvId)
         .is("resolved_date", null);
+      if (findErr) throw new Error(findErr.message);
 
       if (openRows && openRows.length > 0) {
-        const { error } = await supabase
+        const { data: updRows, error } = await supabase
           .from("defect_objections")
           .update({ resolved_date: resolvedDate })
-          .eq("id", openRows[0].id);
-        if (error) throw new Error(error.message);
+          .eq("id", openRows[0].id)
+          .eq("company_id", ctx.companyId)
+          .select("id");
+        assertMutationAffectedRow({
+          error,
+          rows: updRows,
+          actionLabel: "Resolve defect objection",
+        });
       } else {
-        const { error } = await supabase
+        const { data: updRows, error } = await supabase
           .from("invoices")
           .update({ objection_resolution_date: resolvedDate, status: "Pending" })
-          .eq("id", targetInvId);
-        if (error) throw new Error(error.message);
+          .eq("id", targetInvId)
+          .eq("company_id", ctx.companyId)
+          .select("id");
+        assertMutationAffectedRow({
+          error,
+          rows: updRows,
+          actionLabel: "Resolve invoice dispute",
+        });
       }
 
       await refreshWorkspace(ctx.companyId);
@@ -403,23 +870,392 @@ export default function DashboardPage() {
     }
   };
 
-  const handleMarkSettled = async (invoice: Invoice, paidDate: string) => {
+  const uniqueVendors = useMemo(() => {
+    const map = new Map<string, Vendor>();
+    for (const inv of invoices) {
+      if (inv.vendor) map.set(inv.vendor.id, inv.vendor);
+    }
+    for (const po of purchaseOrders) {
+      if (po.vendor) map.set(po.vendor.id, po.vendor);
+    }
+    return Array.from(map.values()).sort((a, b) => a.name.localeCompare(b.name));
+  }, [invoices, purchaseOrders]);
+
+  const handleRecordPayment = async (
+    invoice: Invoice,
+    input: {
+      amount: number;
+      paymentDate: string;
+      paymentMode: PaymentMode;
+      referenceNumber: string | null;
+      notes: string | null;
+    }
+  ) => {
+    assertInvoiceFinancialMutationAllowed(invoice, "Record payment");
+    setActionBusy(true);
+    try {
+      const ctx = await ensureEditableSandbox();
+      const targetInvId = await findInvoiceTargetId(ctx.companyId, invoice);
+      await assertRemoteInvoiceNotDuplicate(ctx.companyId, targetInvId, "Record payment");
+      const supabase = getSupabaseClient();
+
+      const signature = JSON.stringify([ctx.companyId, targetInvId, input]);
+      if (pendingPayment.current?.signature !== signature)
+        pendingPayment.current = { signature, id: crypto.randomUUID() };
+      const { error } = await supabase.rpc("record_confirmed_payment", {
+        p_company: ctx.companyId,
+        p_invoice: targetInvId,
+        p_request: pendingPayment.current.id,
+        p_date: input.paymentDate,
+        p_amount: input.amount,
+        p_method: input.paymentMode,
+        p_reference: input.referenceNumber,
+        p_notes: input.notes,
+      });
+      if (error) throw new Error(error.message);
+      await refreshWorkspace(ctx.companyId);
+      pendingPayment.current = null;
+      if (selectedInvoiceId) setSelectedInvoiceId(targetInvId);
+      showToast(
+        `Recorded payment of ₹${input.amount.toLocaleString("en-IN")} on ${invoice.invoice_number}.`
+      );
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleReversePayment = async (invoice: Invoice, paymentId: string) => {
     setActionBusy(true);
     try {
       const ctx = await ensureEditableSandbox();
       const targetInvId = await findInvoiceTargetId(ctx.companyId, invoice);
       const supabase = getSupabaseClient();
 
-      const { error } = await supabase
-        .from("invoices")
-        .update({ status: "Paid", paid_date: paidDate })
-        .eq("id", targetInvId);
+      const { data: targetPayments, error: fetchErr } = await supabase
+        .from("invoice_payments")
+        .select("*")
+        .eq("company_id", ctx.companyId)
+        .eq("invoice_id", targetInvId);
+      if (fetchErr) throw new Error(fetchErr.message);
 
+      const targetPaymentId = resolveClonedPaymentId({
+        origInvoice: invoice,
+        origPaymentId: paymentId,
+        targetCompanyId: ctx.companyId,
+        targetInvoiceId: targetInvId,
+        targetPayments: (targetPayments ?? []) as InvoicePayment[],
+      });
+
+      if (!targetPaymentId) {
+        throw new Error("Could not locate target sandbox payment record to reverse.");
+      }
+
+      const { data: updatedRows, error } = await supabase
+        .from("invoice_payments")
+        .update({ status: "Reversed" })
+        .eq("id", targetPaymentId)
+        .eq("company_id", ctx.companyId)
+        .select("id");
+      assertMutationAffectedRow({
+        error,
+        rows: updatedRows,
+        actionLabel: "Reverse payment",
+      });
+
+      await refreshWorkspace(ctx.companyId);
+      if (selectedInvoiceId) setSelectedInvoiceId(targetInvId);
+      showToast("Payment reversed and invoice balance updated.");
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleCreatePurchaseOrder = async (input: {
+    vendorId: string;
+    poNumber: string;
+    poDate: string;
+    agreedCreditDays: number | null;
+    subtotal: number;
+    taxAmount: number;
+    totalAmount: number;
+    notes: string;
+    lineDescription: string;
+    quantity: number;
+    unitPrice: number;
+    taxRate: number;
+  }) => {
+    setActionBusy(true);
+    try {
+      const ctx = await ensureEditableSandbox();
+      const supabase = getSupabaseClient();
+
+      // Remap demo vendor ID to sandbox vendor ID if triggered before first sandbox edit
+      let resolvedVendorId = input.vendorId;
+      const origVendor = uniqueVendors.find((v) => v.id === input.vendorId);
+      if (origVendor && origVendor.company_id !== ctx.companyId) {
+        const { data: matchVen, error: venLookupErr } = await supabase
+          .from("vendors")
+          .select("id")
+          .eq("company_id", ctx.companyId)
+          .ilike("name", origVendor.name)
+          .limit(1)
+          .maybeSingle();
+        if (venLookupErr) throw new Error(venLookupErr.message);
+        if (matchVen?.id) resolvedVendorId = matchVen.id;
+      }
+
+      const { data: createdPoId, error: rpcErr } = await supabase.rpc(
+        "create_purchase_order_atomic",
+        {
+          p_company_id: ctx.companyId,
+          p_vendor_id: resolvedVendorId,
+          p_po_number: input.poNumber,
+          p_po_date: input.poDate,
+          p_agreed_credit_days: input.agreedCreditDays,
+          p_has_written_agreement: input.agreedCreditDays !== null,
+          p_subtotal: input.subtotal,
+          p_tax_amount: input.taxAmount,
+          p_total_amount: input.totalAmount,
+          p_notes: input.notes || null,
+          p_line_items: [
+            {
+              line_number: 1,
+              description: input.lineDescription,
+              quantity: input.quantity,
+              unit: "NOS",
+              unit_price: input.unitPrice,
+              tax_rate: input.taxRate,
+              line_total: input.totalAmount,
+            },
+          ],
+        }
+      );
+
+      if (rpcErr || !createdPoId) {
+        throw new Error(rpcErr?.message ?? "Failed to create Purchase Order atomically.");
+      }
+
+      await refreshWorkspace(ctx.companyId);
+      showToast(`Created Purchase Order ${input.poNumber}.`);
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleLinkInvoiceToPo = async (invoice: Invoice, po: PurchaseOrder) => {
+    setActionBusy(true);
+    try {
+      const ctx = await ensureEditableSandbox();
+      const targetInvId = await findInvoiceTargetId(ctx.companyId, invoice);
+      const supabase = getSupabaseClient();
+
+      // Always fetch the invoice's real vendor_id in the target workspace (F-04)
+      const { data: realInvRow, error: invLookupErr } = await supabase
+        .from("invoices")
+        .select("vendor_id, vendor:vendors(name)")
+        .eq("id", targetInvId)
+        .eq("company_id", ctx.companyId)
+        .single();
+      if (invLookupErr || !realInvRow) {
+        throw new Error(invLookupErr?.message ?? "Target invoice not found in sandbox.");
+      }
+
+      let targetPoId = po.id;
+      let targetPoVendorId = po.vendor_id;
+      if (po.company_id !== ctx.companyId) {
+        const { data: poMatchRow, error: poLookupErr } = await supabase
+          .from("purchase_orders")
+          .select("id, vendor_id")
+          .eq("company_id", ctx.companyId)
+          .eq("vendor_id", realInvRow.vendor_id)
+          .eq("po_number", po.po_number)
+          .limit(1)
+          .maybeSingle();
+        if (poLookupErr || !poMatchRow?.id) {
+          throw new Error(poLookupErr?.message ?? CROSS_VENDOR_PO_LINK_ERROR_MSG);
+        }
+        targetPoId = poMatchRow.id;
+        targetPoVendorId = poMatchRow.vendor_id;
+      }
+
+      if (String(realInvRow.vendor_id) !== String(targetPoVendorId)) {
+        throw new Error(CROSS_VENDOR_PO_LINK_ERROR_MSG);
+      }
+
+      // Preserve genuine invoice vendor identity during PO matching (never spoof po.vendor_id!)
+      const matchRes = matchInvoiceToPurchaseOrder({
+        invoice: {
+          ...invoice,
+          company_id: ctx.companyId,
+          vendor_id: String(realInvRow.vendor_id),
+          po_number: po.po_number,
+        },
+        purchaseOrder: {
+          ...po,
+          id: targetPoId,
+          company_id: ctx.companyId,
+          vendor_id: String(targetPoVendorId),
+        },
+        poLineItems: po.line_items,
+        invoiceLineItems: invoice.line_items,
+      });
+
+      const { data: linkedId, error: linkErr } = await supabase.rpc(
+        "link_invoice_to_po_atomic",
+        {
+          p_company_id: ctx.companyId,
+          p_invoice_id: targetInvId,
+          p_po_id: targetPoId,
+          p_po_number: po.po_number,
+          p_po_match_status: matchRes.status,
+          p_discrepancies: matchRes.findings.map((f) => ({
+            category: "po_mismatch",
+            severity: f.severity,
+            title: `PO Mismatch (${po.po_number})`,
+            explanation: f.message,
+            expected_value: f.expectedValue ?? null,
+            actual_value: f.actualValue ?? null,
+          })),
+          p_score: matchRes.score,
+        }
+      );
+      if (linkErr || !linkedId) {
+        throw new Error(linkErr?.message ?? "Failed to link invoice to Purchase Order.");
+      }
+
+      await refreshWorkspace(ctx.companyId);
+      showToast(
+        `Linked ${invoice.invoice_number} to ${po.po_number} (${matchRes.status}).`
+      );
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleUpdateDiscrepancyStatus = async (
+    invoice: Invoice,
+    discrepancyId: string,
+    status: DiscrepancyStatus,
+    reason?: string
+  ) => {
+    const cleanReason = (reason ?? "").trim();
+    if ((status === "resolved" || status === "dismissed") && cleanReason.length < 8) {
+      throw new Error(
+        "A resolution or dismissal reason of at least 8 characters is required."
+      );
+    }
+    setActionBusy(true);
+    try {
+      const ctx = await ensureEditableSandbox();
+      const targetInvId = await findInvoiceTargetId(ctx.companyId, invoice);
+      const supabase = getSupabaseClient();
+
+      const { data: targetDiscrepancies, error: fetchErr } = await supabase
+        .from("invoice_discrepancies")
+        .select("*")
+        .eq("company_id", ctx.companyId)
+        .eq("invoice_id", targetInvId);
+      if (fetchErr) throw new Error(fetchErr.message);
+
+      const targetDiscrepancyId = resolveClonedDiscrepancyId({
+        origInvoice: invoice,
+        origDiscrepancyId: discrepancyId,
+        targetCompanyId: ctx.companyId,
+        targetDiscrepancies: (targetDiscrepancies ?? []) as InvoiceDiscrepancy[],
+      });
+
+      if (!targetDiscrepancyId) {
+        throw new Error("Could not locate target sandbox discrepancy record to update.");
+      }
+
+      const { data: updatedId, error: rpcErr } = await supabase.rpc(
+        "transition_exception",
+        {
+          p_company_id: ctx.companyId,
+          p_invoice_id: targetInvId,
+          p_discrepancy_id: targetDiscrepancyId,
+          p_status: status,
+          p_expected:
+            invoice.discrepancies?.find((d) => d.id === discrepancyId)?.status ?? null,
+          p_reason: cleanReason,
+          p_evidence_id: null,
+        }
+      );
+
+      if (rpcErr || !updatedId) {
+        throw new Error(
+          rpcErr?.message ?? "Failed to update discrepancy status atomically."
+        );
+      }
+
+      await refreshWorkspace(ctx.companyId);
+      if (selectedInvoiceId) setSelectedInvoiceId(targetInvId);
+      showToast(`Discrepancy marked ${status} (audit reason recorded).`);
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleUpdateDuplicateStatus = async (
+    invoice: Invoice,
+    status: DuplicateStatus
+  ) => {
+    setActionBusy(true);
+    try {
+      const ctx = await ensureEditableSandbox();
+      const targetInvId = await findInvoiceTargetId(ctx.companyId, invoice);
+      const supabase = getSupabaseClient();
+      const { data: updatedRows, error } = await supabase
+        .from("invoices")
+        .update({ duplicate_status: status })
+        .eq("id", targetInvId)
+        .eq("company_id", ctx.companyId)
+        .select("id");
+      assertMutationAffectedRow({
+        error,
+        rows: updatedRows,
+        actionLabel: "Update duplicate review status",
+      });
+
+      await refreshWorkspace(ctx.companyId);
+      if (selectedInvoiceId) setSelectedInvoiceId(targetInvId);
+      showToast(`Duplicate status updated to ${status.replace(/_/g, " ")}.`);
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleAddEvidence = async (
+    invoice: Invoice,
+    input: {
+      evidenceType: EvidenceType;
+      fileName: string | null;
+      mimeType: string | null;
+      fileSizeBytes: number | null;
+      sha256Hash: string | null;
+      notes: string | null;
+    }
+  ) => {
+    setActionBusy(true);
+    try {
+      const ctx = await ensureEditableSandbox();
+      const targetInvId = await findInvoiceTargetId(ctx.companyId, invoice);
+      const supabase = getSupabaseClient();
+      const { error } = await supabase.from("invoice_evidence").insert({
+        company_id: ctx.companyId,
+        invoice_id: targetInvId,
+        evidence_type: input.evidenceType,
+        file_name: input.fileName,
+        mime_type: input.mimeType,
+        file_size_bytes: input.fileSizeBytes,
+        sha256_hash: input.sha256Hash,
+        notes: input.notes,
+      });
       if (error) throw new Error(error.message);
 
       await refreshWorkspace(ctx.companyId);
       if (selectedInvoiceId) setSelectedInvoiceId(targetInvId);
-      showToast(`Invoice ${invoice.invoice_number} marked Paid.`);
+      showToast("Supporting evidence recorded in audit trail.");
     } finally {
       setActionBusy(false);
     }
@@ -446,11 +1282,6 @@ export default function DashboardPage() {
     [company, summary, taxRegime, taxSlabRate, asOfDate, showToast]
   );
 
-  const handleMarkPaidAndVoucher = async (invoice: Invoice) => {
-    await handleMarkSettled(invoice, asOfDate);
-    handleDownloadAuditNote({ ...invoice, status: "Paid", paid_date: asOfDate });
-  };
-
   const handleVerifyVendor = async (invoice: Invoice) => {
     if (!invoice.vendor) return;
     setActionBusy(true);
@@ -459,90 +1290,286 @@ export default function DashboardPage() {
       const targetInvId = await findInvoiceTargetId(ctx.companyId, invoice);
       const supabase = getSupabaseClient();
 
-      const { data: invRow } = await supabase
+      const { data: invRow, error: invErr } = await supabase
         .from("invoices")
         .select("vendor_id")
         .eq("id", targetInvId)
+        .eq("company_id", ctx.companyId)
         .maybeSingle();
 
-      if (!invRow?.vendor_id) throw new Error("Vendor record not found.");
+      if (invErr || !invRow?.vendor_id) {
+        throw new Error(invErr?.message ?? "Vendor record not found.");
+      }
 
-      const { error } = await supabase
+      const { data: updRows, error } = await supabase
         .from("vendors")
         .update({
           eligibility_verified_at: new Date().toISOString(),
           eligibility_source: "Manual Udyam Portal Confirmation (Sandbox)",
         })
-        .eq("id", invRow.vendor_id);
+        .eq("id", invRow.vendor_id)
+        .eq("company_id", ctx.companyId)
+        .select("id");
 
-      if (error) throw new Error(error.message);
+      assertMutationAffectedRow({
+        error,
+        rows: updRows,
+        actionLabel: "Confirm vendor Udyam portal check",
+      });
 
       await refreshWorkspace(ctx.companyId);
       if (selectedInvoiceId) setSelectedInvoiceId(targetInvId);
-      showToast(`Vendor ${invoice.vendor.name} verified on Udyam.`);
+      showToast(`Vendor ${invoice.vendor.name} portal check confirmed.`);
     } finally {
       setActionBusy(false);
     }
   };
 
   const handleSaveParsedInvoice = async (payload: VerifiedInvoiceSubmission) => {
+    if (saveInFlightRef.current) return;
+    saveInFlightRef.current = true;
     setActionBusy(true);
     try {
       const ctx = await ensureEditableSandbox();
       const supabase = getSupabaseClient();
 
-      const { data: vendorRow, error: vErr } = await supabase
+      // Resolve existing vendor context FIRST in ctx.companyId before PO lookup (F-05 / NEW-01 / F-10)
+      // Uses exact same deterministic (created_at ASC, id ASC) ordering as create_invoice_bundle_atomic.
+      const { data: existingVendors, error: vendLookupErr } = await supabase
         .from("vendors")
-        .insert({
-          company_id: ctx.companyId,
-          name: payload.vendorName,
-          udyam_number: payload.udyamNumber,
-          udyam_registration_date: payload.udyamRegistrationDate,
-          enterprise_tier: payload.enterpriseTier,
-          activity_type: payload.activityType,
-          eligibility_verified_at: payload.udyamVerified
-            ? new Date().toISOString()
-            : null,
-          eligibility_source: payload.udyamVerified
-            ? "User Confirmed Udyam Portal Check"
-            : null,
-        })
-        .select("id")
-        .single();
+        .select("*")
+        .eq("company_id", ctx.companyId);
+      if (vendLookupErr) throw new Error(vendLookupErr.message);
 
-      if (vErr || !vendorRow) {
-        throw new Error(vErr?.message ?? "Failed to create vendor record.");
+      const vendorResolution = resolveCompanyVendorDeterministic({
+        companyId: ctx.companyId,
+        vendorName: payload.vendorName,
+        udyamNumber: payload.udyamNumber,
+        vendors: (existingVendors ?? []) as Vendor[],
+      });
+      const matchedVendor =
+        vendorResolution.status === "matched" ? vendorResolution.vendor : undefined;
+
+      // I1: Scope PO lookup strictly to the verified vendor_id & refuse ambiguous multi-row hits
+      let resolvedPoId: string | null = null;
+      let resolvedPoObj: PurchaseOrder | null = null;
+      let crossVendorPoWarning: string | null = null;
+      if (payload.poNumber) {
+        if (vendorResolution.status === "ambiguous") {
+          crossVendorPoWarning = `Vendor identity is ambiguous across ${vendorResolution.matches.length} records; PO ${payload.poNumber} was NOT auto-linked and requires review.`;
+        } else if (matchedVendor) {
+          const { data: vendorPos, error: poErr } = await supabase
+            .from("purchase_orders")
+            .select("*, vendor:vendors(*), line_items:po_line_items(*)")
+            .eq("company_id", ctx.companyId)
+            .eq("vendor_id", matchedVendor.id)
+            .eq("po_number", payload.poNumber);
+          if (poErr) throw new Error(poErr.message);
+          if (Array.isArray(vendorPos) && vendorPos.length === 1) {
+            resolvedPoId = String(vendorPos[0].id);
+            resolvedPoObj = vendorPos[0] as PurchaseOrder;
+          } else if (Array.isArray(vendorPos) && vendorPos.length > 1) {
+            crossVendorPoWarning = `Multiple Purchase Orders match ${payload.poNumber} for this supplier; refusing ambiguous auto-link.`;
+          } else {
+            // Check whether another vendor owns that PO number purely to emit an explicit audit warning
+            const { data: otherPos, error: otherErr } = await supabase
+              .from("purchase_orders")
+              .select("id")
+              .eq("company_id", ctx.companyId)
+              .eq("po_number", payload.poNumber)
+              .neq("vendor_id", matchedVendor.id)
+              .limit(1);
+            if (otherErr) throw new Error(otherErr.message);
+            if (Array.isArray(otherPos) && otherPos.length > 0) {
+              crossVendorPoWarning = `Referenced PO ${payload.poNumber} belongs to a different supplier and was NOT linked.`;
+            }
+          }
+        }
       }
 
-      const { data: invRow, error: iErr } = await supabase
-        .from("invoices")
-        .insert({
-          company_id: ctx.companyId,
-          vendor_id: vendorRow.id,
-          invoice_number: payload.invoiceNumber,
-          amount: payload.amount,
-          delivery_date: payload.deliveryDate,
-          has_written_agreement: payload.hasWrittenAgreement,
-          agreed_credit_days: payload.agreedCreditDays,
-          status: "Pending",
-        })
-        .select("id")
-        .single();
+      let resolvedDuplicateOfId: string | null = null;
+      if (payload.duplicateOfInvoiceNumber) {
+        const { data: dupRow, error: dupErr } = await supabase
+          .from("invoices")
+          .select("id")
+          .eq("company_id", ctx.companyId)
+          .eq("invoice_number", payload.duplicateOfInvoiceNumber)
+          .limit(1)
+          .maybeSingle();
+        if (dupErr) throw new Error(dupErr.message);
+        if (dupRow?.id) resolvedDuplicateOfId = String(dupRow.id);
+      }
 
-      if (iErr || !invRow) {
-        throw new Error(iErr?.message ?? "Failed to create invoice record.");
+      const evalVendor = buildVendorContextForIntake({
+        companyId: ctx.companyId,
+        vendorId: matchedVendor?.id ?? "pending-intake-vendor",
+        payload,
+        existingVendor: matchedVendor ?? null,
+      });
+
+      const syntheticForEval: Invoice = {
+        id: "pending-intake-invoice",
+        company_id: ctx.companyId,
+        vendor_id: evalVendor.id,
+        vendor: evalVendor,
+        invoice_number: payload.invoiceNumber,
+        po_id: resolvedPoId,
+        po_number: payload.poNumber ?? null,
+        amount: payload.amount,
+        subtotal: payload.subtotal ?? null,
+        tax_amount: payload.taxAmount ?? null,
+        cgst_amount: payload.cgstAmount ?? null,
+        sgst_amount: payload.sgstAmount ?? null,
+        igst_amount: payload.igstAmount ?? null,
+        other_charges: payload.otherCharges ?? null,
+        round_off: payload.roundOff ?? null,
+        discount_amount: payload.discountAmount ?? null,
+        delivery_date: payload.deliveryDate,
+        written_objection_date: payload.defectObjectionDate,
+        objection_resolution_date: null,
+        deemed_acceptance_date: null,
+        acceptance_date: null,
+        statutory_appointed_day: null,
+        has_written_agreement: payload.hasWrittenAgreement,
+        agreed_credit_days: payload.agreedCreditDays,
+        final_statutory_payment_deadline: null,
+        interest_commencement_date: null,
+        rule_applied_note: null,
+        status: payload.hasDefectObjection ? "Disputed" : "Pending",
+        paid_date: null,
+        alert_15d_sent: false,
+        alert_15d_claimed_at: null,
+        alert_5d_sent: false,
+        alert_5d_claimed_at: null,
+        created_at: new Date().toISOString(),
+        line_items: payload.lineItems?.map((li, idx) => ({
+          id: `tmp-${idx}`,
+          company_id: ctx.companyId,
+          invoice_id: "pending-intake-invoice",
+          created_at: new Date().toISOString(),
+          ...li,
+        })),
+      };
+
+      const poMatchRes = resolvedPoObj
+        ? matchInvoiceToPurchaseOrder({
+            invoice: syntheticForEval,
+            purchaseOrder: resolvedPoObj,
+            poLineItems: resolvedPoObj.line_items,
+            invoiceLineItems: syntheticForEval.line_items,
+          })
+        : null;
+
+      const duplicateMatchesForAudit = detectDuplicateInvoices({
+        candidate: {
+          vendorName: payload.vendorName,
+          invoiceNumber: payload.invoiceNumber,
+          amount: payload.amount,
+          deliveryDate: payload.deliveryDate,
+          documentHash: payload.documentHash ?? null,
+        },
+        existingInvoices: invoices,
+      });
+
+      const detectedDiscrepancies = evaluateInvoiceDiscrepancies({
+        invoice: syntheticForEval,
+        poMatch: poMatchRes,
+        duplicateMatches: duplicateMatchesForAudit,
+        historicalInvoices: invoices,
+      });
+      if (crossVendorPoWarning) {
+        detectedDiscrepancies.push({
+          category: "po_mismatch",
+          severity: "high",
+          title: `Cross-vendor PO reference ignored (${payload.poNumber})`,
+          explanation: crossVendorPoWarning,
+          expectedValue: payload.vendorName,
+          actualValue: payload.poNumber ?? undefined,
+        });
+      }
+
+      const { data: bundleRes, error: rpcErr } = await supabase.rpc(
+        "create_invoice_bundle_atomic",
+        {
+          p_company_id: ctx.companyId,
+          p_vendor_name: payload.vendorName,
+          p_udyam_number: payload.udyamNumber,
+          p_udyam_registration_date: payload.udyamRegistrationDate,
+          p_vendor_gstin: payload.vendorGstin ?? null,
+          p_enterprise_tier: payload.enterpriseTier,
+          p_activity_type: payload.activityType,
+          p_udyam_verified: payload.udyamVerified,
+          p_po_id: resolvedPoId,
+          p_po_number: payload.poNumber ?? null,
+          p_invoice_number: payload.invoiceNumber,
+          p_amount: payload.amount,
+          p_subtotal: payload.subtotal ?? null,
+          p_tax_amount: payload.taxAmount ?? null,
+          p_discount_amount: payload.discountAmount ?? null,
+          p_currency: payload.currency ?? "INR",
+          p_delivery_date: payload.deliveryDate,
+          p_has_written_agreement: payload.hasWrittenAgreement,
+          p_agreed_credit_days: payload.agreedCreditDays,
+          p_credit_term_basis: payload.creditTermBasis ?? "unknown",
+          p_document_hash: payload.documentHash ?? null,
+          p_duplicate_status: payload.duplicateStatus ?? "none",
+          p_duplicate_of_invoice_id: resolvedDuplicateOfId,
+          p_po_match_status:
+            poMatchRes?.status ?? (crossVendorPoWarning ? "mismatch" : "unmatched"),
+          p_defect_objection:
+            payload.hasDefectObjection &&
+            payload.defectObjectionDate &&
+            payload.defectReason
+              ? {
+                  objection_date: payload.defectObjectionDate,
+                  reason: payload.defectReason,
+                }
+              : null,
+          p_line_items: payload.lineItems ?? [],
+          p_evidence: payload.evidenceFile
+            ? {
+                evidence_type: "invoice_document",
+                file_name: payload.evidenceFile.fileName,
+                mime_type: payload.evidenceFile.mimeType,
+                file_size_bytes: payload.evidenceFile.fileSizeBytes,
+                sha256_hash: payload.evidenceFile.sha256Hash,
+                notes: JSON.stringify({
+                  version: "intake-v1",
+                  fields: payload.fieldEvidence ?? [],
+                }),
+              }
+            : null,
+          p_discrepancies: detectedDiscrepancies.map((d) => ({
+            category: d.category,
+            severity: d.severity,
+            title: d.title,
+            explanation: d.explanation,
+            expected_value: d.expectedValue ?? null,
+            actual_value: d.actualValue ?? null,
+          })),
+          p_cgst_amount: payload.cgstAmount ?? null,
+          p_sgst_amount: payload.sgstAmount ?? null,
+          p_igst_amount: payload.igstAmount ?? null,
+          p_other_charges: payload.otherCharges ?? null,
+          p_round_off: payload.roundOff ?? null,
+        }
+      );
+
+      if (rpcErr || !bundleRes) {
+        throw new Error(rpcErr?.message ?? "Failed to save invoice bundle atomically.");
       }
 
       await refreshWorkspace(ctx.companyId);
       showToast(`Saved ${payload.invoiceNumber} to statutory ledger.`);
     } finally {
+      saveInFlightRef.current = false;
       setActionBusy(false);
     }
   };
 
   const handleExportMsme1 = () => {
     const csv = buildFormMsme1Csv({
-      companyName: company?.name ?? "Sahyadri Auto Components Pvt. Ltd.",
+      companyName: company?.name ?? "ArthNex Workspace",
       invoices,
       asOfDate,
     });
@@ -550,49 +1577,80 @@ export default function DashboardPage() {
     showToast("Downloaded Form_MSME1_HalfYearly_Draft.csv.");
   };
 
-  const handleTriggerAlerts = async (recipientOverride?: string) => {
-    const ctx = await ensureEditableSandbox();
-    const res = await fetch("/api/send-alerts", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${ctx.accessToken}`,
-      },
-      body: JSON.stringify({
-        companyId: ctx.companyId,
-        asOfDate,
-        recipientEmail: recipientOverride,
-      }),
+  const handleExportReport = (kind: ReportExportKind) => {
+    const csv = buildFinancialReportCsv({
+      kind,
+      companyName: company?.name ?? "ArthNex Workspace",
+      invoices,
+      purchaseOrders,
+      vendors: uniqueVendors,
+      asOfDate,
     });
-    const json = await res.json();
-    if (!res.ok) {
-      throw new Error(json.error ?? "Failed to send deadline alerts.");
-    }
-    await refreshWorkspace(ctx.companyId);
-    return json;
+    triggerTextDownload(`ArthNex_${kind}_${asOfDate}.csv`, csv, "text/csv;charset=utf-8");
+    showToast(`Exported ${kind.replace(/_/g, " ")} CSV.`);
   };
 
-  const handleTriggerBellAlerts = async () => {
-    setAlertSending(true);
-    setErrorBanner(null);
-    try {
-      const res = await handleTriggerAlerts();
-      showToast(
-        res.sentCount > 0
-          ? `Sent ${res.sentCount} deadline alert(s) to ${res.recipient} (${res.skippedCount} skipped, ${res.failedCount} failed).`
-          : `All pending deadline alerts already sent (${res.skippedCount} checked).`
+  const handleTriggerAlerts = async () => {
+    if (isDemoAccount || isSandboxActive) {
+      throw new Error(
+        "Outbound email alerts are disabled in the public Judge Demo workspace."
       );
-    } catch (err) {
-      const msg =
-        err instanceof Error ? err.message : "Failed to dispatch deadline alerts.";
-      setErrorBanner(
-        msg === "Failed to fetch"
-          ? "Unable to reach /api/send-alerts. Ensure the Next.js server is running on this port and refresh the page."
-          : msg
-      );
-    } finally {
-      setAlertSending(false);
     }
+    const supabase = getSupabaseClient();
+    const ctx = await ensureEditableSandbox();
+    const targetCompanyId = ctx.companyId;
+    const accessToken = ctx.accessToken;
+
+    const sendWithToken = async (token: string) =>
+      fetch("/api/send-alerts", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          companyId: targetCompanyId,
+          asOfDate,
+        }),
+      });
+
+    let res = await sendWithToken(accessToken);
+
+    if (res.status === 401) {
+      const { data: refreshedData } = await supabase.auth.getSession();
+      const retryToken = refreshedData.session?.access_token ?? null;
+      if (!retryToken) {
+        throw new Error("Session expired. Reinitialize your sandbox.");
+      }
+      res = await sendWithToken(retryToken);
+      if (res.status === 401) {
+        throw new Error("Session expired. Reinitialize your sandbox.");
+      }
+    }
+
+    const json = await res.json();
+    if (!res.ok) {
+      const categories = Array.isArray(json.failed)
+        ? Array.from(
+            new Set(
+              json.failed
+                .map((f: { failureCategory?: string }) => f.failureCategory)
+                .filter(
+                  (c: unknown): c is string => typeof c === "string" && c.length > 0
+                )
+            )
+          )
+        : [];
+      const catSuffix = categories.length > 0 ? ` [${categories.join(", ")}]` : "";
+      const baseMsg =
+        json.error ??
+        (res.status === 502
+          ? "Email alert delivery failed upstream."
+          : "Failed to send deadline alerts.");
+      throw new Error(`${baseMsg}${catSuffix}`);
+    }
+    await refreshWorkspace(targetCompanyId);
+    return json;
   };
 
   useEffect(() => {
@@ -618,38 +1676,46 @@ export default function DashboardPage() {
     mobileNavOpen,
   ]);
 
-  if (loading) {
+  if (loading || !authChecked || !authUserId) {
     return (
       <div
         aria-busy="true"
-        aria-label="Loading TaxShield dashboard"
-        className="min-h-screen overflow-x-clip bg-[#F5F7FB] lg:pl-56 xl:pl-60"
+        aria-label="Checking ArthNex session"
+        className="arthnex-bg-mesh min-h-screen overflow-x-clip lg:pl-56 xl:pl-60"
       >
-        <div className="h-16 border-b border-[#E8EEF5] bg-white px-6 py-4">
-          <div className="h-8 w-72 max-w-full animate-pulse rounded-xl bg-slate-200" />
+        <div className="h-16 border-b border-white/10 bg-[#080C21]/80 px-6 py-4">
+          <div className="h-8 w-72 max-w-full animate-pulse rounded-full bg-white/10" />
         </div>
         <div className="mx-auto max-w-[1600px] space-y-5 px-4 py-6 sm:px-6 lg:px-8">
-          <div className="h-9 w-56 animate-pulse rounded-xl bg-slate-200" />
+          <div className="h-9 w-56 animate-pulse rounded-xl bg-white/10" />
           <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 xl:grid-cols-4">
             {[0, 1, 2, 3].map((k) => (
-              <div key={k} className="saas-card h-32 animate-pulse bg-white/80 p-5" />
+              <div key={k} className="saas-card h-32 animate-pulse p-5" />
             ))}
           </div>
           <div className="grid grid-cols-1 gap-5 md:grid-cols-2 xl:grid-cols-12">
-            <div className="saas-card h-64 animate-pulse bg-white/80 md:col-span-2 xl:col-span-5" />
-            <div className="saas-card h-64 animate-pulse bg-white/80 xl:col-span-4" />
-            <div className="saas-card h-64 animate-pulse bg-white/80 xl:col-span-3" />
+            <div className="saas-card h-64 animate-pulse md:col-span-2 xl:col-span-5" />
+            <div className="saas-card h-64 animate-pulse xl:col-span-4" />
+            <div className="saas-card h-64 animate-pulse xl:col-span-3" />
           </div>
         </div>
       </div>
     );
   }
 
+  if (!company)
+    return (
+      <main className="p-8" role="status">
+        {errorBanner ?? "Workspace unavailable."}{" "}
+        <button onClick={() => void handleSignOut()}>Sign out</button>
+      </main>
+    );
+
   return (
-    <div className="min-h-screen overflow-x-clip bg-[#F5F7FB] lg:pl-56 xl:pl-60">
+    <div className="arthnex-bg-mesh min-h-screen overflow-x-clip lg:pl-56 xl:pl-60">
       <a
         href="#main-content"
-        className="sr-only focus:not-sr-only focus:fixed focus:left-4 focus:top-4 focus:z-50 focus:rounded-xl focus:bg-[#1864F2] focus:px-4 focus:py-2 focus:text-xs focus:font-semibold focus:text-white"
+        className="sr-only focus:not-sr-only focus:fixed focus:left-4 focus:top-4 focus:z-50 focus:rounded-xl focus:bg-[#6D28D9] focus:px-4 focus:py-2 focus:text-xs focus:font-semibold focus:text-white"
       >
         Skip to main content
       </a>
@@ -660,7 +1726,9 @@ export default function DashboardPage() {
         sandboxBusy={sandboxBusy}
         onLaunchSandbox={() => void handleLaunchSandbox()}
         onResetSandbox={() => void handleResetSandbox()}
-        onOpenLegalGuide={() => setActiveTab("reports")}
+        onOpenLegalGuide={() => setActiveTab("help")}
+        onOpenAssistant={() => setActiveTab("assistant")}
+        onSignOut={() => void handleSignOut()}
         mobileOpen={mobileNavOpen}
         onCloseMobile={() => setMobileNavOpen(false)}
       />
@@ -676,10 +1744,13 @@ export default function DashboardPage() {
         taxRegime={taxRegime}
         onTaxRegimeChange={handleTaxRegimeChange}
         alertCount={alertCount}
-        alertSending={alertSending}
-        onTriggerBellAlerts={() => void handleTriggerBellAlerts()}
+        alertSending={false}
+        onTriggerBellAlerts={() => setAlertsOpen(true)}
         isSandboxActive={isSandboxActive}
-        companyName={company?.name ?? "Sahyadri Mfg Pvt Ltd"}
+        companyName={company?.name ?? "ArthNex Workspace"}
+        userEmail={authUserEmail}
+        userDisplayName={authUserName}
+        onSignOut={() => void handleSignOut()}
         onOpenMobileNav={() => setMobileNavOpen(true)}
       />
 
@@ -687,10 +1758,21 @@ export default function DashboardPage() {
         id="main-content"
         className="mx-auto w-full max-w-[1600px] space-y-5 px-4 pt-6 pb-20 sm:px-6 lg:px-8"
       >
+        {arbitrageError && (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center gap-2 rounded-2xl border border-amber-500/40 bg-amber-500/15 px-4 py-3 text-xs text-amber-100 backdrop-blur"
+          >
+            <AlertTriangle className="h-4 w-4 shrink-0 text-amber-300" />
+            <span className="break-words">
+              Financial calculation paused due to invalid invoice data: {arbitrageError}
+            </span>
+          </div>
+        )}
         {errorBanner && (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-700">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-rose-500/40 bg-rose-500/15 px-4 py-3 text-xs text-rose-200 backdrop-blur">
             <div className="flex min-w-0 items-center gap-2">
-              <AlertTriangle className="h-4 w-4 shrink-0" />
+              <AlertTriangle className="h-4 w-4 shrink-0 text-rose-300" />
               <span className="break-words">{errorBanner}</span>
             </div>
             <button
@@ -704,47 +1786,62 @@ export default function DashboardPage() {
         )}
 
         {toastMsg && (
-          <div className="flex items-center gap-2 rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs font-medium text-emerald-900">
-            <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
+          <div
+            className={`flex items-center gap-2 rounded-2xl border px-4 py-2.5 text-xs font-medium backdrop-blur ${
+              toastTone === "warning"
+                ? "border-amber-500/45 bg-amber-500/15 text-amber-200"
+                : "border-emerald-500/40 bg-emerald-500/15 text-emerald-200"
+            }`}
+          >
+            {toastTone === "warning" ? (
+              <AlertTriangle className="h-4 w-4 shrink-0 text-amber-300" />
+            ) : (
+              <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-300" />
+            )}
             <span>{toastMsg}</span>
           </div>
         )}
 
         {activeTab === "dashboard" && (
-          <DashboardView
-            invoices={filteredInvoices}
-            summary={summary}
-            taxRegime={taxRegime}
-            taxSlabRate={taxSlabRate}
-            asOfDate={asOfDate}
-            actionBusy={actionBusy || sandboxBusy}
-            onNavigateTab={setActiveTab}
-            onOpenAddInvoice={() => setAddDrawerOpen(true)}
-            onOpenSimulator={() => setSimulatorDrawerOpen(true)}
-            onOpenDisputeModal={(inv) => {
-              setDisputeTargetInvoice(inv ?? null);
-              setDisputeModalOpen(true);
-            }}
-            onExportMsme1={handleExportMsme1}
-            onMarkPaidAndVoucher={(inv) =>
-              void runGuardedAction(() => handleMarkPaidAndVoucher(inv))
-            }
-            onQuickResolveDispute={(inv) =>
-              void runGuardedAction(() => handleResolveObjection(inv, asOfDate))
-            }
-            onDownloadAuditNote={handleDownloadAuditNote}
-            onViewBreakdown={(inv) => setSelectedInvoiceId(inv.id)}
-          />
+          <>
+            {debouncedSearchQuery.trim() && (
+              <div className="rounded-xl border border-[#8B5CF6]/40 bg-[#6D28D9]/15 px-3.5 py-2 text-xs text-[#E2E8F0]">
+                Invoice list is filtered by{" "}
+                <strong className="text-white">&quot;{debouncedSearchQuery}&quot;</strong>
+                ; portfolio summary metrics reflect the full active workspace.
+              </div>
+            )}
+            <DashboardView
+              invoices={filteredInvoices}
+              summary={summary}
+              taxRegime={taxRegime}
+              taxSlabRate={taxSlabRate}
+              asOfDate={asOfDate}
+              actionBusy={actionBusy || sandboxBusy}
+              onNavigateTab={setActiveTab}
+              onOpenAddInvoice={() => setAddDrawerOpen(true)}
+              onOpenSimulator={() => setSimulatorDrawerOpen(true)}
+              onOpenDisputeModal={(inv) => {
+                setDisputeTargetInvoice(inv ?? null);
+                setDisputeModalOpen(true);
+              }}
+              onExportMsme1={handleExportMsme1}
+              onMarkPaidAndVoucher={(inv) => setSelectedInvoiceId(inv.id)}
+              onQuickResolveDispute={(inv) =>
+                void runGuardedAction(() => handleResolveObjection(inv, asOfDate))
+              }
+              onDownloadAuditNote={handleDownloadAuditNote}
+              onViewBreakdown={(inv) => setSelectedInvoiceId(inv.id)}
+            />
+          </>
         )}
 
         {activeTab === "invoices" && (
-          <div className="space-y-5">
+          <div className="animate-page-enter space-y-5">
             <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
               <div>
-                <h1 className="text-2xl font-bold tracking-tight text-[#111827]">
-                  Invoices
-                </h1>
-                <p className="mt-0.5 text-sm text-[#6B7280]">
+                <h1 className="text-2xl font-bold tracking-tight text-white">Invoices</h1>
+                <p className="mt-0.5 text-sm text-[#94A3B8]">
                   Full searchable ledger with Sec. 15 statutory caps and Sec. 2(b) dispute
                   tracking
                 </p>
@@ -752,7 +1849,7 @@ export default function DashboardPage() {
               <button
                 type="button"
                 onClick={() => setAddDrawerOpen(true)}
-                className="inline-flex w-full cursor-pointer items-center justify-center gap-2 rounded-xl bg-[#1864F2] px-4 py-2.5 text-sm font-semibold text-white shadow-sm hover:bg-[#1557D0] sm:w-auto"
+                className="arthnex-btn-primary inline-flex w-full cursor-pointer items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-sm font-semibold sm:w-auto"
               >
                 <Plus className="h-4 w-4" />
                 Add Invoice
@@ -768,9 +1865,7 @@ export default function DashboardPage() {
               actionBusy={actionBusy || sandboxBusy}
               selectedInvoiceId={selectedInvoiceId}
               onSelectInvoice={(inv) => setSelectedInvoiceId(inv.id)}
-              onMarkPaidAndVoucher={(inv) =>
-                void runGuardedAction(() => handleMarkPaidAndVoucher(inv))
-              }
+              onMarkPaidAndVoucher={(inv) => setSelectedInvoiceId(inv.id)}
               onQuickResolveDispute={(inv) =>
                 void runGuardedAction(() => handleResolveObjection(inv, asOfDate))
               }
@@ -781,6 +1876,7 @@ export default function DashboardPage() {
 
         {activeTab === "vendors" && (
           <VendorsView
+            asOfDate={asOfDate}
             invoices={filteredInvoices}
             isBusy={actionBusy || sandboxBusy}
             onVerifyVendor={(inv) => runGuardedAction(() => handleVerifyVendor(inv))}
@@ -788,29 +1884,56 @@ export default function DashboardPage() {
           />
         )}
 
+        {activeTab === "purchase_orders" && (
+          <PurchaseOrdersView
+            purchaseOrders={purchaseOrders}
+            invoices={invoices}
+            vendors={uniqueVendors}
+            isBusy={actionBusy || sandboxBusy}
+            searchQuery={debouncedSearchQuery}
+            onClearSearch={() => {
+              setSearchQuery("");
+              setDebouncedSearchQuery("");
+            }}
+            onCreatePurchaseOrder={handleCreatePurchaseOrder}
+            onLinkInvoiceToPo={handleLinkInvoiceToPo}
+            onInspectInvoice={(inv) => setSelectedInvoiceId(inv.id)}
+          />
+        )}
+
         {activeTab === "optimizer" && (
-          <div className="space-y-5">
+          <div className="animate-page-enter space-y-5">
             <div>
-              <h1 className="text-2xl font-bold tracking-tight text-[#111827]">
+              <h1 className="text-2xl font-bold tracking-tight text-white">
                 Tax Optimizer
               </h1>
-              <p className="mt-0.5 text-sm text-[#6B7280]">
+              <p className="mt-0.5 text-sm text-[#94A3B8]">
                 Interactive March 31 Cash-vs-Tax Arbitrage Simulator (0/1 Knapsack)
               </p>
             </div>
 
+            <DecisionDesk
+              company={company}
+              invoices={invoices}
+              orders={purchaseOrders}
+              cutoff={asOfDate}
+              inspect={setSelectedInvoiceId}
+              onRefreshWorkspace={() => refreshWorkspace(company.id)}
+              key={company.id}
+            />
             <LiquidityOptimizer
               availableCashBudget={availableCashBudget}
               taxSlabRate={taxSlabRate}
               taxRegime={taxRegime}
               rbiOverrideRate={rbiOverrideRate}
               asOfDate={asOfDate}
+              isSandboxActive={isSandboxActive}
               summary={summary}
               onChangeBudget={handleBudgetChange}
               onChangeTaxRate={handleTaxRateChange}
               onChangeTaxRegime={handleTaxRegimeChange}
               onChangeRbiOverride={handleRbiOverrideChange}
-              onChangeAsOfDate={setAsOfDate}
+              onChangeAsOfDate={handleAsOfDateChange}
             />
 
             <InvoiceLedgerTable
@@ -822,9 +1945,7 @@ export default function DashboardPage() {
               actionBusy={actionBusy || sandboxBusy}
               selectedInvoiceId={selectedInvoiceId}
               onSelectInvoice={(inv) => setSelectedInvoiceId(inv.id)}
-              onMarkPaidAndVoucher={(inv) =>
-                void runGuardedAction(() => handleMarkPaidAndVoucher(inv))
-              }
+              onMarkPaidAndVoucher={(inv) => setSelectedInvoiceId(inv.id)}
               onQuickResolveDispute={(inv) =>
                 void runGuardedAction(() => handleResolveObjection(inv, asOfDate))
               }
@@ -836,18 +1957,61 @@ export default function DashboardPage() {
         {activeTab === "reports" && (
           <ComplianceReportsView
             invoices={invoices}
+            purchaseOrders={purchaseOrders}
             taxRegime={taxRegime}
             asOfDate={asOfDate}
             onExportMsme1={handleExportMsme1}
+            onExportReport={handleExportReport}
             onDownloadAuditNote={handleDownloadAuditNote}
+          />
+        )}
+
+        {activeTab === "assistant" && (
+          <AssistantView
+            companyId={company?.id ?? null}
+            companyName={
+              company?.name ??
+              (isSandboxActive ? "Judge Demo Sandbox" : "ArthNex Workspace")
+            }
+            asOfDate={asOfDate}
+            isSandboxActive={isSandboxActive}
+            invoices={invoices}
+            summary={summary}
+            taxRegime={taxRegime}
+            onLaunchSandbox={ensureEditableSandbox}
+            onNavigateTab={setActiveTab}
+            onExportMsme1={handleExportMsme1}
+          />
+        )}
+
+        {activeTab === "help" && (
+          <HelpCenterView
+            isWorkspaceLoaded={Boolean(company)}
+            isSandboxActive={isSandboxActive}
+            workspaceMode={
+              isSandboxActive ? "sandbox" : isDemoAccount ? "demo" : "production"
+            }
+            onNavigateTab={setActiveTab}
+            onOpenAssistant={() => setActiveTab("assistant")}
+            onOpenAddInvoice={() => setAddDrawerOpen(true)}
           />
         )}
       </main>
 
       {addDrawerOpen && (
         <AddInvoiceDrawer
+          key={`${authUserId ?? "none"}:${authAccountType}:${authEmailConfirmed ? "1" : "0"}:${company?.id ?? "none"}`}
           isOpen={addDrawerOpen}
           isSaving={actionBusy || sandboxBusy}
+          isSandboxActive={isSandboxActive}
+          canUseExtraction={canUseExtraction}
+          extractionAccessReason={extractionAccessReason}
+          sandboxBusy={sandboxBusy}
+          companyId={company?.id ?? null}
+          vendors={uniqueVendors}
+          existingInvoices={invoices}
+          purchaseOrders={purchaseOrders}
+          onLaunchSandbox={() => void handleLaunchSandbox()}
           onClose={() => setAddDrawerOpen(false)}
           onSaveInvoice={handleSaveParsedInvoice}
         />
@@ -868,7 +2032,7 @@ export default function DashboardPage() {
           onChangeTaxRate={handleTaxRateChange}
           onChangeTaxRegime={handleTaxRegimeChange}
           onChangeRbiOverride={handleRbiOverrideChange}
-          onChangeAsOfDate={setAsOfDate}
+          onChangeAsOfDate={handleAsOfDateChange}
         />
       )}
 
@@ -890,7 +2054,9 @@ export default function DashboardPage() {
 
       {selectedInvoice && (
         <InvoiceAuditDrawer
+          key={selectedInvoice.id}
           invoice={selectedInvoice}
+          purchaseOrders={purchaseOrders}
           allocation={summary.allocations[selectedInvoice.id]}
           taxRegime={taxRegime}
           fyEndDate={summary.fyEndDate}
@@ -899,8 +2065,12 @@ export default function DashboardPage() {
           onClose={() => setSelectedInvoiceId(null)}
           onLogObjection={handleLogObjection}
           onResolveObjection={handleResolveObjection}
-          onMarkSettled={handleMarkSettled}
-          onVerifyVendor={handleVerifyVendor}
+          onRecordPayment={handleRecordPayment}
+          onReversePayment={handleReversePayment}
+          onUpdateDiscrepancyStatus={handleUpdateDiscrepancyStatus}
+          onUpdateDuplicateStatus={handleUpdateDuplicateStatus}
+          onAddEvidence={handleAddEvidence}
+          onVerifyVendor={(inv) => runGuardedAction(() => handleVerifyVendor(inv))}
           onDownloadAuditNote={handleDownloadAuditNote}
         />
       )}
@@ -911,7 +2081,7 @@ export default function DashboardPage() {
           invoices={invoices}
           asOfDate={asOfDate}
           taxSlabRate={taxSlabRate}
-          isSandboxActive={isSandboxActive}
+          isSandboxActive={isSandboxActive || isDemoAccount}
           onClose={() => setAlertsOpen(false)}
           onTriggerAlerts={handleTriggerAlerts}
         />

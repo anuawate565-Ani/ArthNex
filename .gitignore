@@ -37,8 +37,29 @@ __pycache__/
 .pytest_cache/
 .mypy_cache/
 
-# Internal planning notes & local reference scratch (keep repo clean for hackathon)
+# Internal planning notes, private audit outputs & local QA evidence
 docs/
+outputs/
+qa-evidence/
 implementation_plan.md
 new blue print idea .md
 example ui image.jpeg
+
+# Database dumps, backups & local SQLite artifacts
+*.dump
+*.backup
+*.sql.gz
+*.sql.bak
+*.bak
+*.sqlite
+*.sqlite3
+
+# Private keys & certificates
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Supabase CLI local temp metadata
+supabase/.temp/
+.temp/

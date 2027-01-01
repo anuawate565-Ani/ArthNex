@@ -1,0 +1,20 @@
+title = "ArthNex Gitleaks Config"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Exclude build artifacts and documented placeholder examples only"
+paths = [
+  '''^\.next/''',
+  '''^node_modules/''',
+  '''^package-lock\.json$''',
+]
+regexes = [
+  '''example-anon-key''',
+  '''your-supabase-(?:anon|service-role)-key''',
+  '''your-groq-api-key''',
+  '''your-brevo-api-key''',
+  '''your-random-cron-secret''',
+  '''postgres_(?:ci|disposable)_only''',
+]

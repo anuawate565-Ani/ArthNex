@@ -1,5 +1,8 @@
 name: CI
 
+permissions:
+  contents: read
+
 on:
   push:
     branches:
@@ -41,3 +44,220 @@ jobs:
           NEXT_PUBLIC_SUPABASE_URL: https://example.supabase.co
           NEXT_PUBLIC_SUPABASE_ANON_KEY: example-anon-key
         run: npm run build
+
+  database-tests:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: public.ecr.aws/supabase/postgres:17.12.0.009
+        env:
+          POSTGRES_PASSWORD: postgres_ci_disposable_only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install psql client
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends postgresql-client
+
+      - name: Prepare disposable GoTrue stub columns
+        env:
+          PGPASSWORD: postgres_ci_disposable_only
+        run: |
+          psql -h 127.0.0.1 -p 5432 -U supabase_admin -d postgres -v ON_ERROR_STOP=1 -c \
+            "ALTER TABLE auth.users ADD COLUMN IF NOT EXISTS email_confirmed_at timestamptz; ALTER TABLE auth.users ADD COLUMN IF NOT EXISTS is_anonymous boolean DEFAULT false;"
+
+      - name: Apply migrations 001 through 022
+        env:
+          PGPASSWORD: postgres_ci_disposable_only
+        run: |
+          set -euo pipefail
+          for m in \
+            001_initial_schema.sql \
+            002_rls_security.sql \
+            003_p0_security_hardening.sql \
+            004_p0_alert_claim_tokens.sql \
+            005_product_expansion.sql \
+            006_adversarial_hardening.sql \
+            007_financial_integrity_duplicate_po_guards.sql \
+            008_discrepancy_resolution_audit_guards.sql \
+            009_discrepancy_status_write_guard.sql \
+            010_notification_retry_queue.sql \
+            011_invoice_gst_component_persistence.sql \
+            012_distributed_rate_limit.sql \
+            013_notification_lifecycle_and_security_guards.sql \
+            014_targeted_remediation_guards.sql \
+            015_seed_judge_sandbox_gst_components.sql \
+            016_user_workspace_provisioning.sql \
+            017_verified_email_enforcement.sql \
+            018_gst_nonneg_and_sandbox_temp_qual.sql \
+            019_decision_support.sql \
+            020_post_forensic_remediation.sql \
+            021_three_way_match_hardening.sql \
+            022_three_way_match_invoice_integrity.sql \
+            023_durable_ai_budgets.sql; do
+            echo "Applying $m"
+            psql -h 127.0.0.1 -p 5432 -U postgres -d postgres -v ON_ERROR_STOP=1 -q -f "supabase/migrations/$m"
+          done
+
+      - name: Setup Node.js for strict TAP verification
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Run all pgTAP suites with strict TAP parser
+        env:
+          PGPASSWORD: postgres_ci_disposable_only
+        run: |
+          set -euo pipefail
+          run_pgtap() {
+            local file="$1"
+            echo "Running $file"
+            local out
+            local rc=0
+            out=$(psql -h 127.0.0.1 -p 5432 -U postgres -d postgres -q -t -A -v ON_ERROR_STOP=1 -f "supabase/tests/$file") || rc=$?
+            printf '%s\n' "$out"
+            if [ "$rc" -ne 0 ]; then
+              echo "psql exited with status $rc for $file"
+              exit "$rc"
+            fi
+            printf '%s\n' "$out" | node scripts/check-tap.mjs --suite "$file"
+          }
+          for t in \
+            rls_test.sql \
+            product_expansion_test.sql \
+            financial_integrity_test.sql \
+            discrepancy_integrity_test.sql \
+            discrepancy_write_guard_test.sql \
+            notification_retry_queue_test.sql \
+            gst_components_test.sql \
+            distributed_rate_limit_test.sql \
+            notification_lifecycle_test.sql \
+            targeted_remediation_test.sql \
+            seed_gst_components_test.sql \
+            user_workspace_provisioning_test.sql \
+            verified_email_enforcement_test.sql \
+            r3_hardening_test.sql \
+            decision_support_test.sql \
+            post_forensic_remediation_test.sql \
+            three_way_match_hardening_test.sql \
+            three_way_match_invoice_integrity_test.sql \
+            durable_ai_budgets_test.sql; do
+            run_pgtap "$t"
+          done
+
+      - name: Verify rollback and re-apply for 009 through 022 (DB-001 contract)
+        env:
+          PGPASSWORD: postgres_ci_disposable_only
+        run: |
+          set -euo pipefail
+          run_pgtap() {
+            local file="$1"
+            echo "Post-rollback re-run: $file"
+            local out
+            local rc=0
+            out=$(psql -h 127.0.0.1 -p 5432 -U postgres -d postgres -q -t -A -v ON_ERROR_STOP=1 -f "supabase/tests/$file") || rc=$?
+            printf '%s\n' "$out"
+            if [ "$rc" -ne 0 ]; then
+              echo "psql exited with status $rc for $file"
+              exit "$rc"
+            fi
+            printf '%s\n' "$out" | node scripts/check-tap.mjs --suite "$file"
+          }
+          # DB-001: Forward migrations (including 019–022) are strictly once-only unless
+          # rolled back first. Test rollback -> verify intact -> re-apply -> re-run pgTAP.
+          for rb in \
+            022_three_way_match_invoice_integrity_rollback.sql \
+            021_three_way_match_hardening_rollback.sql \
+            020_post_forensic_remediation_rollback.sql \
+            019_decision_support_rollback.sql \
+            018_gst_nonneg_and_sandbox_temp_qual_rollback.sql \
+            017_verified_email_enforcement_rollback.sql \
+            016_user_workspace_provisioning_rollback.sql \
+            015_seed_judge_sandbox_gst_components_rollback.sql \
+            014_targeted_remediation_guards_rollback.sql \
+            013_notification_lifecycle_and_security_guards_rollback.sql \
+            012_distributed_rate_limit_rollback.sql \
+            011_invoice_gst_component_persistence_rollback.sql \
+            010_notification_retry_queue_rollback.sql \
+            009_discrepancy_status_write_guard_rollback.sql; do
+            psql -h 127.0.0.1 -p 5432 -U postgres -d postgres -v ON_ERROR_STOP=1 -q -f "supabase/migrations/$rb"
+          done
+          for m in \
+            009_discrepancy_status_write_guard.sql \
+            010_notification_retry_queue.sql \
+            011_invoice_gst_component_persistence.sql \
+            012_distributed_rate_limit.sql \
+            013_notification_lifecycle_and_security_guards.sql \
+            014_targeted_remediation_guards.sql \
+            015_seed_judge_sandbox_gst_components.sql \
+            016_user_workspace_provisioning.sql \
+            017_verified_email_enforcement.sql \
+            018_gst_nonneg_and_sandbox_temp_qual.sql \
+            019_decision_support.sql \
+            020_post_forensic_remediation.sql \
+            021_three_way_match_hardening.sql \
+            022_three_way_match_invoice_integrity.sql \
+            023_durable_ai_budgets.sql; do
+            psql -h 127.0.0.1 -p 5432 -U postgres -d postgres -v ON_ERROR_STOP=1 -q -f "supabase/migrations/$m"
+          done
+          for t in \
+            discrepancy_write_guard_test.sql \
+            notification_retry_queue_test.sql \
+            gst_components_test.sql \
+            distributed_rate_limit_test.sql \
+            notification_lifecycle_test.sql \
+            targeted_remediation_test.sql \
+            seed_gst_components_test.sql \
+            user_workspace_provisioning_test.sql \
+            verified_email_enforcement_test.sql \
+            r3_hardening_test.sql \
+            decision_support_test.sql \
+            post_forensic_remediation_test.sql \
+            three_way_match_hardening_test.sql \
+            three_way_match_invoice_integrity_test.sql \
+            durable_ai_budgets_test.sql; do
+            run_pgtap "$t"
+          done
+
+  security-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Audit npm dependencies (high/critical)
+        run: npm audit --audit-level=high
+
+  secret-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Scan repository secrets with Gitleaks (SHA-pinned, redacted)
+        # gitleaks/gitleaks-action v2.3.9 verified commit SHA
+        uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c8
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_CONFIG: .gitleaks.toml
+          GITLEAKS_ENABLE_UPLOAD_ARTIFACT: "false"
+          GITLEAKS_ENABLE_SUMMARY: "false"
+          GITLEAKS_REDACT: "true"

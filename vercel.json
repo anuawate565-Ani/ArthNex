@@ -3,6 +3,10 @@
     {
       "path": "/api/send-alerts",
       "schedule": "0 9 * * *"
+    },
+    {
+      "path": "/api/process-alert-retries",
+      "schedule": "0 10 * * *"
     }
   ]
 }

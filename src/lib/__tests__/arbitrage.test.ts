@@ -183,9 +183,13 @@ describe("0/1 Knapsack & Arbitrage Engine", () => {
       rbiOverrideRate: null,
       asOfDate: "2027-03-02", // 30 days inclusive
     });
+    assert.equal(breakdown.rateStatus, "verified");
     assert.equal(breakdown.activeRbiRatePercent, 6.25);
     assert.equal(breakdown.nominalAnnualRatePercent, 18.75);
-    assert.ok(breakdown.effectiveAnnualizedRatePercent > 20.44);
+    assert.ok(
+      breakdown.effectiveAnnualizedRatePercent !== null &&
+        breakdown.effectiveAnnualizedRatePercent > 20.44
+    );
     assert.equal(breakdown.actualAccruedInterest, 15625); // 10,00,000 * (0.1875/12) = 15,625
   });
 
@@ -229,4 +233,148 @@ describe("0/1 Knapsack & Arbitrage Engine", () => {
     assert.equal(mixed.isRbiOverride, true);
     assert.equal(mixed.nominalSec16RatePercent, 21);
   });
+});
+
+it("applies effective payments before daily accrual and preserves earlier monthly rests", () => {
+  // January 30-day rest = 1500 on 100000. Next 29 days = 1471.75.
+  // A Feb 27 payment reduces only the final two days by 2 × 25.
+  for (const [date, interest] of [
+    ["2026-01-01", 1485.88],
+    ["2026-02-27", 2921.75],
+    ["2026-03-01", 2971.75],
+    [null, 2971.75],
+  ] as const) {
+    const invoice = makeInvoice({
+      interest_commencement_date: "2026-01-01",
+      payments: date
+        ? [
+            {
+              id: "p",
+              invoice_id: "i1",
+              company_id: "c1",
+              payment_date: date,
+              created_at: date,
+              status: "Confirmed",
+              amount: 50000,
+              payment_mode: "Other",
+              notes: null,
+              reference_number: null,
+            },
+          ]
+        : [],
+    });
+    assert.equal(
+      computeSection16Interest({
+        invoice,
+        asOfDate: "2026-02-28",
+        rbiRates: [],
+        rbiOverrideRate: 6,
+      }).actualAccruedInterest,
+      interest
+    );
+  }
+});
+
+it("handles 1-paise payment, leap day, late reversal, and full settlement while preserving prior accrual", () => {
+  // Full settlement on day 30 still retains the 30-day accrued interest (₹1,500 on ₹1L @ 18%)
+  const settledAfter30 = makeInvoice({
+    amount: 100000,
+    interest_commencement_date: "2026-01-01",
+    payments: [
+      {
+        id: "p1",
+        invoice_id: "i1",
+        company_id: "c1",
+        payment_date: "2026-01-15",
+        created_at: "2026-01-15",
+        status: "Confirmed",
+        amount: 40000,
+        payment_mode: "NEFT",
+        notes: null,
+        reference_number: null,
+      },
+      {
+        id: "p2",
+        invoice_id: "i1",
+        company_id: "c1",
+        payment_date: "2026-01-31",
+        created_at: "2026-01-31",
+        status: "Confirmed",
+        amount: 60000,
+        payment_mode: "NEFT",
+        notes: null,
+        reference_number: null,
+      },
+    ],
+  });
+  const settledRes = computeSection16Interest({
+    invoice: settledAfter30,
+    asOfDate: "2026-02-28",
+    rbiRates: [],
+    rbiOverrideRate: 6,
+  });
+  assert.ok((settledRes.actualAccruedInterest ?? 0) > 0);
+  const laterSettled = computeSection16Interest({
+    invoice: settledAfter30,
+    asOfDate: "2026-03-31",
+    rbiRates: [],
+    rbiOverrideRate: 6,
+  });
+  assert.equal(laterSettled.actualAccruedInterest, settledRes.actualAccruedInterest);
+
+  // Late reversal restores principal from reversed_on date forward
+  const reversedInv = makeInvoice({
+    amount: 100000,
+    interest_commencement_date: "2026-01-01",
+    payments: [
+      {
+        id: "pr",
+        invoice_id: "i1",
+        company_id: "c1",
+        payment_date: "2026-01-01",
+        created_at: "2026-01-01",
+        status: "Reversed",
+        reversed_on: "2026-02-01",
+        amount: 50000,
+        payment_mode: "NEFT",
+        notes: null,
+        reference_number: null,
+      },
+    ],
+  });
+  const revAccrued = computeSection16Interest({
+    invoice: reversedInv,
+    asOfDate: "2026-02-28",
+    rbiRates: [],
+    rbiOverrideRate: 6,
+  }).actualAccruedInterest!;
+  assert.ok(revAccrued > 1485.88 && revAccrued < 2971.75);
+
+  // 1-paise payment + leap-day boundary (2024-02-29)
+  const leapInv = makeInvoice({
+    amount: 100000,
+    interest_commencement_date: "2024-02-28",
+    payments: [
+      {
+        id: "pp",
+        invoice_id: "i1",
+        company_id: "c1",
+        payment_date: "2024-02-29",
+        created_at: "2024-02-29",
+        status: "Confirmed",
+        amount: 0.01,
+        payment_mode: "UPI",
+        notes: null,
+        reference_number: null,
+      },
+    ],
+  });
+  const leapRes = computeSection16Interest({
+    invoice: leapInv,
+    asOfDate: "2024-03-01",
+    rbiRates: [],
+    rbiOverrideRate: 6,
+  });
+  assert.equal(leapRes.daysOverdue, 3);
+  assert.equal(leapRes.actualAccruedInterest, 150);
 });

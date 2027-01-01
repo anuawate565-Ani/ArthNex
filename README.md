@@ -1,154 +1,177 @@
-# TaxShield — MSME 45-Day Payment & Tax-Shield Copilot
+# ArthNex — Limited Cash. Multiple Invoices. Explainable Payment Decisions.
 
-**Deterministic MSMED Act Section 15/16 deadline enforcement, Section 37(2)(g)/43B(h) cash-vs-tax knapsack optimization, and audit-ready compliance workflows for Indian B2B finance teams.**
+**Evidence-backed MSMED Act Section 15/16 compliance, Section 37(2)(g)/43B(h) cash-constrained payment prioritization (0/1 Knapsack), durable three-way Invoice–PO–GRN matching, and audit-ready reporting for Indian B2B finance teams.**
 
-> **Live Deployment:** https://prompt-wars-0-0.vercel.app
-> **Synthetic Data & Legal Disclaimer:** All pre-loaded supplier and invoice records (`Sahyadri Auto Components Pvt. Ltd.`) are **synthetic test data**. Section 16 compound-interest figures, Form MSME-1 CSV exports (`DRAFT PREPARATION EXPORT — NOT AN OFFICIAL MCA FORM MSME-1 FILING`), and Form 3CD Clause 22 notes (`INTERNAL AUDIT WORKING NOTE — NOT AN OFFICIAL FORM 3CD FILING`) are decision-support estimates and not formal legal, tax, or statutory filings.
+> **Synthetic Data & Legal Disclaimer:** All pre-loaded demo records (`Sahyadri Auto Components Pvt. Ltd.`) are **synthetic test data**. Section 16 compound-interest figures, Form MSME-1 CSV exports (`DRAFT PREPARATION EXPORT — NOT AN OFFICIAL MCA FORM MSME-1 FILING`), and Form 3CD Clause 22 notes (`INTERNAL AUDIT WORKING NOTE — NOT AN OFFICIAL FORM 3CD FILING`) are decision-support estimates — **not** guaranteed savings, legal advice, or official statutory filings. Qualified CA/legal review is required before filing.
+>
+> **Status Notice:** Local engineering verification (`001`–`022`, `18` pgTAP suites, `275` unique assertions, `223` unique Node tests across `58` suites, clean-room portable release archive, upgraded local persistent DB `001`–`022` with verified backup, and real Chrome `159` visual acceptance) completed. **GitHub push, live GitHub Actions run, hosted Supabase/Vercel deployment, and live Groq/Brevo provider runs remain pending owner authorization.** See [RELEASE_READINESS.md](RELEASE_READINESS.md).
+
+---
+
+## Product Screenshots (Synthetic Judge Demo Data)
+
+| Dashboard (Desktop `1440×900`) | Decision Desk — Durable 3-Way Match (`Migration 022`) |
+| --- | --- |
+| ![ArthNex Dashboard](assets/screenshots/dashboard-desktop.png) | ![Decision Desk 3-Way Match](assets/screenshots/decision-desk-3way-match.png) |
+
+| Tax Optimizer (₹18.5L Budget Scenario) | AI Financial Copilot (`Demo Simulation` Mode) |
+| --- | --- |
+| ![Tax Optimizer Budget](assets/screenshots/tax-optimizer-budget.png) | ![AI Financial Copilot](assets/screenshots/ai-copilot-grounded.png) |
+
+| Partial Payment (`₹2,00,000` Confirmed) | Payment Reversal (`₹12,00,000` Restored) |
+| --- | --- |
+| ![Partial Payment Ledger](assets/screenshots/invoice-audit-payment-ledger.png) | ![Payment Reversal Ledger](assets/screenshots/invoice-audit-payment-reversed.png) |
+
+| Audit History (`workspace_audit` Search) | Mobile Responsive (`390×844`) |
+| --- | --- |
+| ![Workspace Audit History](assets/screenshots/workspace-audit-history.png) | ![Mobile Dashboard](assets/screenshots/dashboard-mobile.png) |
 
 ---
 
 ## 1. Problem Statement
 
-Under **Section 15** of India's **MSMED Act, 2006**, buyers must pay Micro and Small suppliers within **15 days** (if no written agreement exists) or the agreed period **capped at 45 calendar days** from acceptance or deemed acceptance (`Sec. 2(b)`). Under **Section 43B(h)** of the Income-tax Act, 1961 (through FY 2025–26) and **Section 37(2)(g) & Section 37(3)** of the Income-tax Act, 2025 (FY 2026–27 onward), unpaid Micro and Small supplier balances past the Section 15 limit at year-end are **disallowed as a tax deduction in that year and deferred to the year of actual payment**. Late payments also trigger **Section 16** compound interest with monthly rests at **3× the RBI Bank Rate** (`18.75% p.a.` nominal at `6.25%` RBI rate), which is permanently non-deductible under **Section 23**.
+Under **Section 15** of India's **MSMED Act, 2006**, buyers must pay Micro and Small suppliers within **15 days** (without a written agreement) or the agreed period **capped at 45 calendar days** from acceptance/deemed acceptance (`Sec. 2(b)`). Under **Section 43B(h)** of the Income-tax Act, 1961 (through FY 2025–26) and **Section 37(2)(g) & Section 37(3)** of the Income-tax Act, 2025 (FY 2026–27 onward), unpaid Micro and Small supplier balances past the Section 15 limit at year-end are **disallowed as a tax deduction in that year and deferred to the year of actual payment**. Late payments also incur **Section 16** compound interest with monthly rests at **3× the RBI Bank Rate**, permanently non-deductible under **Section 23**.
 
-Standard ERPs fail because they compute due dates from `Invoice Date + Entered Credit Days` (e.g., scheduling Net-90 terms at 90 days instead of capping at 45), ignore Section 2(b) 15-day defect-objection resets, fail to exempt Medium enterprises/Traders/unregistered vendors, and offer no constrained optimization when year-end cash (`₹13,00,000`) is lower than total payables (`₹37,50,000`).
-
----
-
-## 2. Chosen Vertical
-
-**Industrial / Business Environment** (`Campus & Industries | Build Smarter Ecosystems`) — B2B accounts payable compliance, working-capital liquidity allocation, and tax-audit readiness.
+Standard ERPs calculate due dates from `Invoice Date + Entered Credit Days` (missing the 45-day cap and Sec. 2(b) 15-day defect-objection clock resets), mix exempt suppliers (Medium/Traders/unregistered) with covered MSEs, and offer no constrained optimization when year-end cash (`₹13,00,000`) is smaller than total payables (`₹37,50,000`).
 
 ---
 
-## 3. Solution Overview & Key Features
+## 2. Implemented Capabilities
 
-- **Neuro-Symbolic Legal State Machine (PostgreSQL Triggers):** Tracks the 9-date Sec. 2(b)/15 model (`delivery_date`, `written_objection_date`, `objection_resolution_date`, `deemed_acceptance_date`, `acceptance_date`, `statutory_appointed_day`, `final_statutory_payment_deadline`, `interest_commencement_date`, `rule_applied_note`), overriding Net-60/90 contracts to 45d, unwritten orders to 15d, and rejecting out-of-window (`>15d`) defect objections.
-- **Exact 0/1 Knapsack Cash-vs-Tax Arbitrage Simulator:** Selects the optimal non-split subset of pending `Eligible` invoices due on or before the March 31 FY cutoff within available cash (`₹0`–`₹25L+` slider & `₹5L / ₹13L / ₹25L` presets), preserving working capital on April/May maturities, disputed bills, and exempt suppliers.
-- **Section 16 Monthly-Rests Interest Engine:** Queries historical `rbi_bank_rates` (`6.25%` effective `2026-12-04` → `18.75% p.a.` nominal / `20.45%` effective annualized) or a manual override, separating **Actual Accrued** from **+30d Projected** interest.
-- **One-Click Isolated Judge Sandbox (Zero Login Wall):** Visitors inspect the read-only demo immediately (`00000000-0000-0000-0000-000000000001`), and clicking any write action (or **Launch Editable Demo**) silently activates an anonymous RLS-isolated company via `seed_judge_sandbox()` / `reset_judge_sandbox()`.
-- **AI-Assisted Document Intake + Deterministic Fallback:** Client-side PDF parsing (`pdfjs-dist`, returning `422 OCR_REQUIRED` on empty scanned PDFs) + Groq (`openai/gpt-oss-20b` via native `fetch`) with automatic fallback to `src/lib/ruleParser.ts`, feeding an editable 6-field verification drawer.
-- **Idempotent Brevo Deadline Alerts & Draft Compliance Exports:** Atomic claim-locked 15-day / 5-day email alerts via Brevo (`POST /api/send-alerts`), one-click **Form MSME-1 Draft CSV** (`S.O. 2751(E)` 4-bucket schedule), and **Form 3CD Clause 22 & Payment Settlement Vouchers**.
+| Capability | Status | Notes |
+| --- | --- | --- |
+| Statutory Sec. 2(b)/15 triggers & 0/1 Knapsack Tax Optimizer | **Implemented** | Exact branch-and-bound (`N <= 25`, verified `maxGap = ₹0` vs brute-force for `N=8/12/16`) + scaled DP approximate fallback (`N > 25`); historical `asOfDate` prioritization (`ARB-H1`) |
+| Isolated Per-Visitor Judge Demo (RLS) | **Implemented** | Anonymous Supabase Auth (`is_anonymous = true`), no shared password, `seed_judge_sandbox()` / `reset_judge_sandbox()`, `DEMO-100` fixture, zero paid AI/email calls |
+| Authenticated Registered-User Onboarding | **Implemented** | Email confirmation, fail-closed `provision_user_workspace()` (`016`/`017`/`019`), empty private workspace (`₹0` initial budget, zero sample rows) |
+| AI Document Intake + Evidence Provenance | **Implemented** | Groq REST API (configurable via `GROQ_MODEL`, default `openai/gpt-oss-20b`) + deterministic `ruleParser.ts` fallback; normalized INR & line-item evidence spans (`fieldEvidence.ts`), `validateEvidencePayload()` |
+| Purchase Orders, GRN & Durable 3-Way Match | **Implemented** | Migrations `020`–`022`: `three_way_match_allocations`, `FOR UPDATE` row locking on `goods_receipts`, `invoices`, & `invoice_line_items`, authoritative invoice-line & PO-line validation, atomic first-PO binding, blank/ambiguous SKU rejection, `request_id` idempotency, wired directly in Decision Desk UI |
+| Decision Desk & Cash-Flow Forecasting | **Implemented** | Opening cash input, forward obligation inclusion (`FIN-002`), 30/60/90-day horizons, scenario comparison, `Trace this number`, JSON & formula-safe CSV Reconciliation Pack |
+| Historically Accurate As-Of Reports | **Implemented** | Unified `resolveHistoricalInvoiceStatus()` across `invoice_register`, `audit_invoice_register`, `outstanding_payables`, Form MSME-1, Form 3CD working notes, Dashboard, and Financial Copilot; future payments excluded from default interest projections unless explicitly enabled |
+| Smart Exception Center | **Implemented** | `transition_exception()` (`019`) with optimistic concurrency (`40001`), mandatory reasons, inner RPC revoked from `authenticated` |
+| Audit Trail (Full-History Search & Cursor Pagination) | **Implemented** | Trigger-captured `workspace_audit` across consequential tables, server-side search + stable cursor pagination (`recorded_at`, `id`), `idx_workspace_audit_filter_cursor` |
+| AI Financial Copilot | **Beta (Deterministic Verified)** | Grounded facts router + attribution/contradiction validator; live Groq narrative evaluation `NOT RUN` |
+| Brevo Alerts & Durable Retry Queue | **Beta (Local/Mock Verified)** | Claim tokens (`004`), retry queue (`010`), lifecycle guards (`013`/`014`), `authorized_alert_recipient` (`019`); live Brevo not tested |
+| Distributed Rate Limiting | **Implemented** | Migration `012` PostgreSQL RPC; fails closed (HTTP `503`) if `RATE_LIMIT_HASH_SECRET` is unset in production |
+| Govt Udyam/GST/MCA API & Image OCR | **Not Implemented** | Manual verification checkbox; zero-text scanned PDFs return `422 OCR_REQUIRED` |
 
 ---
 
-## 4. Working Methodology & 60-Second Demo Walkthrough
-
-1. **Zero-Wall Read-Only Entry:** Opening the app loads the pre-seeded FY 2026–27 year-end crunch (`₹13,00,000` cash budget vs. `₹37,50,000` total payables across 5 synthetic MSME/non-MSME scenarios) in read-only mode without requiring credentials.
-2. **One-Click Isolated Sandbox:** Clicking **Launch Editable Demo** (or any write action) invokes Supabase Anonymous Sign-In + `seed_judge_sandbox()` to clone an isolated ledger scoped to `owner_id = auth.uid()` under Row Level Security.
-3. **Document Intake & Verification:** Uploading a digital `.pdf`/`.txt` invoice or selecting a sample extracts structured fields via `/api/extract-invoice` (Groq + deterministic regex fallback) into an editable 6-field verification drawer before PostgreSQL triggers assign `statutory_appointed_day` and `final_statutory_payment_deadline`.
-4. **0/1 Knapsack Cash-vs-Tax Simulation:** Adjusting available March 31 cash, tax regime (`Sec. 37(2)(g)` vs. `Sec. 43B(h)`), corporate tax slab, and RBI Bank Rate recomputes the exact subset of bills to settle now vs. defer safely into April/May.
-5. **Defect Clock Reset & Compliance Exports:** Finance teams can log or resolve a Section 2(b) written defect objection (within 15 days of delivery), mark invoices settled, trigger idempotent Brevo deadline alerts (`/api/send-alerts`), and export draft **Form MSME-1 CSV** and **Form 3CD Clause 22** working notes.
-
----
-
-## 5. Architecture & Approach
+## 3. Architecture
 
 ```mermaid
 flowchart LR
-  UI["Next.js App Router UI (TaxShield)"] -->|"PDF/TXT Text"| Extract["/api/extract-invoice (Groq + ruleParser fallback)"]
-  UI -->|"0/1 Knapsack + Sec. 16"| Engine["src/lib/arbitrage.ts (Deterministic TS)"]
-  UI -->|"Anon Auth + RLS"| Supa[("Supabase PostgreSQL 17 + Triggers")]
-  UI -->|"Bell / Cron"| Alerts["/api/send-alerts (Atomic Claim Lock)"]
-  Alerts -->|"SMTP API (HTTP 201)"| Brevo["Brevo Transactional Email"]
-  Supa -->|"Sec. 2(b) / Sec. 15 / Udyam"| Triggers["PL/pgSQL Triggers + Composite FKs"]
-```
-
-1. **Determinism First:** LLMs (`Groq`) only extract unstructured text into an editable verification form. All statutory dates, Udyam eligibility, interest compounding, and knapsack selections are 100% deterministic.
-2. **Database-Enforced Integrity:** Composite FKs `(company_id, vendor_id)` and `(company_id, invoice_id)` prevent cross-tenant references; RLS policies restrict `anon` to read-only demo reads and isolate authenticated/sandbox users by `owner_id = (SELECT auth.uid())`.
-3. **API Hardening:** Security headers in [next.config.ts](next.config.ts), sliding-window IP rate limiting + same-origin validation in [src/lib/rateLimit.ts](src/lib/rateLimit.ts), and atomic `alert_*_claimed_at` locks in `/api/send-alerts`.
-
----
-
-## 6. Technology Stack
-
-- **Frontend & API:** Next.js 15 (App Router), React 19, TypeScript, Tailwind CSS v4, `lucide-react`
-- **Database & Auth:** Supabase (PostgreSQL 17, Anonymous Sign-Ins, Row Level Security, `SECURITY DEFINER` Sandbox RPCs, `pgTAP`)
-- **AI & Document Parsing:** Groq REST API (`openai/gpt-oss-20b` via native `fetch` + deterministic TS `ruleParser.ts`), `pdfjs-dist`
-- **Alerts & Scheduling:** Brevo Transactional Email API (`v3/smtp/email`), Vercel Cron (`vercel.json`)
-- **Quality & CI:** ESLint, Prettier, Node native test runner (`node --test --experimental-test-coverage`), GitHub Actions
-
----
-
-## 7. Project Structure
-
-```text
-.
-├── .github/workflows/ci.yml        # Lint, format check, typecheck, coverage tests, build
-├── supabase/
-│   ├── migrations/
-│   │   ├── 001_initial_schema.sql  # Tables, RBI rates, Sec. 2(b)/15 triggers, 5-scenario seed
-│   │   └── 002_rls_security.sql    # RLS policies & seed/reset_judge_sandbox() RPCs
-│   └── tests/rls_test.sql          # 8-assertion pgTAP security & trigger suite
-├── src/
-│   ├── app/
-│   │   ├── api/extract-invoice/    # Groq + deterministic rule fallback API (422/429/200)
-│   │   ├── api/send-alerts/        # Idempotent Brevo 15d/5d alert API (CRON_SECRET or JWT)
-│   │   ├── globals.css             # Design tokens, focus-visible, reduced-motion, print styles
-│   │   └── page.tsx                # App shell, lazy-loaded drawers/views, debounced search
-│   ├── components/                 # SidebarNav, TopBar, DashboardView, LiquidityOptimizer, drawers
-│   └── lib/
-│       ├── arbitrage.ts            # Exact 0/1 Knapsack solver + Sec. 16 monthly-rests engine
-│       ├── exports.ts              # Form MSME-1 CSV & Form 3CD Clause 22 working note builders
-│       ├── invoiceStatus.ts        # Shared status pills & plain-English rule tooltips
-│       ├── judgeAuth.ts            # Anonymous sandbox auth & workspace snapshot loader
-│       ├── rateLimit.ts            # Sliding-window rate limiter, IP helper, control-char sanitizer
-│       ├── ruleParser.ts           # Deterministic regex PO/invoice/Udyam extractor
-│       └── __tests__/              # Node unit & edge-case tests
-├── next.config.ts                  # Security headers & pdfjs-dist webpack config
-├── vercel.json                     # Daily cron schedule for /api/send-alerts
-└── LICENSE                         # MIT License
+  UI["Next.js 15 App Router UI (ArthNex)"] -->|"PDF/TXT Text"| Extract["/api/extract-invoice (Groq + ruleParser fallback)"]
+  UI -->|"Natural Language Query"| Assistant["/api/assistant (Deterministic + Grounded Groq)"]
+  UI -->|"0/1 Knapsack + Sec. 16"| Engine["src/lib/arbitrage.ts + decisionSupport.ts"]
+  UI -->|"Auth + RLS"| Supa[("Supabase PostgreSQL 17 + Migrations 001–022")]
+  UI -->|"Bell / Cron"| Alerts["/api/send-alerts (Claim Token + Retry Enqueue)"]
+  Cron["Cron Scheduler"] -->|"CRON_SECRET"| Retries["/api/process-alert-retries (SKIP LOCKED)"]
+  Alerts -->|"HTTP 201"| Brevo["Brevo Transactional Email"]
+  Retries -->|"Bounded Backoff / delivery_unknown"| Brevo
+  Supa -->|"Sec. 2(b)/15, 3-Way Match, Audit"| Triggers["PL/pgSQL Triggers + Protected RPCs"]
 ```
 
 ---
 
-## 8. Setup, Environment Variables & Running Locally
+## 4. Setup & Environment Variables
 
-1. **Install dependencies** (requires Node.js 22+ / 24+):
-   ```bash
-   npm install
-   ```
-2. **Configure environment variables:** Copy `.env.example` to `.env.local` and supply your values:
-   ```env
-   NEXT_PUBLIC_SUPABASE_URL=https://your-project-id.supabase.co
-   NEXT_PUBLIC_SUPABASE_ANON_KEY=your-supabase-anon-key
-   SUPABASE_SERVICE_ROLE_KEY=your-supabase-service-role-key
-   GROQ_API_KEY=your-groq-api-key
-   BREVO_API_KEY=your-brevo-api-key
-   BREVO_SENDER_EMAIL=alerts@example.com
-   ALERT_RECIPIENT_EMAIL=cfo@example.com
-   CRON_SECRET=your-random-cron-secret
-   ```
-3. **Configure Supabase:**
-   - Enable **Authentication → Providers → Allow anonymous sign-ins**.
-   - Run `supabase/migrations/001_initial_schema.sql` and `supabase/migrations/002_rls_security.sql`.
-4. **Start development server:**
-   ```bash
-   npm run dev
-   ```
-
----
-
-## 9. Testing & Verification
+Requirements: **Node.js 22+ / 24+** (CI targets Node `24`; verified locally on Node `26.15.0`), **npm**, and **Supabase / PostgreSQL 17** for database features.
 
 ```bash
-npm run format:check   # Prettier check
-npm run lint           # ESLint (0 warnings)
-npm run typecheck      # TypeScript strict check
-npm run test:coverage  # Node native test suite with coverage report (18/18 tests)
-npm run build          # Production Next.js build
+npm ci
+cp .env.example .env.local   # fill in your own local/sandbox values
+npm run dev
 ```
 
+Documented environment variable **names** (never commit values):
+- `NEXT_PUBLIC_SUPABASE_URL` — Supabase API URL (`http://127.0.0.1:54321` locally)
+- `NEXT_PUBLIC_SUPABASE_ANON_KEY` — Supabase anon/publishable key
+- `SUPABASE_SERVICE_ROLE_KEY` — Server-only key for API routes
+- `GROQ_API_KEY` — Optional server-only Groq API key (falls back to deterministic TypeScript logic when unset)
+- `GROQ_MODEL` — Optional server-only model override (defaults to `openai/gpt-oss-20b`)
+- `BREVO_API_KEY`, `BREVO_SENDER_EMAIL`, `ALERT_RECIPIENT_EMAIL` — Server-only Brevo alert configuration
+- `CRON_SECRET` — Required secret for `/api/send-alerts` (`GET`) and `/api/process-alert-retries`
+- `RATE_LIMIT_HASH_SECRET` — Required in production (`>= 16` chars); fails closed (`503`) if unset
+- `TRUSTED_PROXY_HEADER` — Optional proxy header name (e.g., `x-real-ip`)
+
 ---
 
-## 10. Assumptions, Limitations & Future Scope
+## 5. Database Migrations (`001`–`022`)
 
-- **Assumptions:** Disallowance under Sec. 43B(h) / Sec. 37(2)(g) applies to Udyam-verified **Micro & Small** Manufacturing/Service suppliers. Medium enterprises, Retail/Wholesale Traders (`NIC 45/46/47`), and Unregistered suppliers are exempt. Udyam syntax (`UDYAM-XX-00-0000000`) is separated from portal verification (`eligibility_verified_at`). Sec. 16 monthly-rests compounding uses 30-day partial-month proration as an estimate subject to MSEFC adjudication.
-- **Limitations:** No direct government Udyam API integration (requires manual portal confirmation checkbox); scanned image PDFs require external OCR before extraction; in-memory rate limiting resets per serverless instance cold start.
-- **Future Scope:** Automated Udyam NIC-code verification API integration, client-side Tesseract WASM OCR for scanned PDFs, ERP webhook sync (Tally/Zoho Books), and multi-company CA portfolio views.
+Apply **strictly in numeric order** (exclude `*_rollback.sql` scripts) to a fresh or backed-up database:
+
+- `001_initial_schema.sql` — core tables, RBI rates, Sec. 2(b)/15 triggers
+- `002_rls_security.sql` — tenant-scoped RLS & sandbox RPCs
+- `003_p0_security_hardening.sql` — fail-closed company INSERT & immutable flags
+- `004_p0_alert_claim_tokens.sql` — atomic UUID claim tokens for alerts
+- `005_product_expansion.sql` — POs, line items, payments, evidence, discrepancies
+- `006_adversarial_hardening.sql` — atomic RPCs & payment ledger guards
+- `007_financial_integrity_duplicate_po_guards.sql` — duplicate/cross-vendor PO guards
+- `008_discrepancy_resolution_audit_guards.sql` — discrepancy delete block & atomic RPC
+- `009_discrepancy_status_write_guard.sql` — blocks direct status UPDATE & forged audit
+- `010_notification_retry_queue.sql` — server-only Brevo retry queue (`SKIP LOCKED`)
+- `011_invoice_gst_component_persistence.sql` — CGST/SGST/IGST/other_charges/round_off columns
+- `012_distributed_rate_limit.sql` — PostgreSQL distributed rate limiting RPC
+- `013_notification_lifecycle_and_security_guards.sql` — notification reservation lifecycle guards
+- `014_targeted_remediation_guards.sql` — scoped retry failure & reconciliation guards
+- `015_seed_judge_sandbox_gst_components.sql` — synthetic GST seed data for demo sandbox
+- `016_user_workspace_provisioning.sql` — `provision_user_workspace()` RPC
+- `017_verified_email_enforcement.sql` — confirmed-email check in workspace provisioning
+- `018_gst_nonneg_and_sandbox_temp_qual.sql` — non-negative GST checks & `pg_temp._po_map`
+- `019_decision_support.sql` — `cash_inputs`, `goods_receipts`, `workspace_audit`, `workspace_permitted`, `DEMO-100`
+- `020_post_forensic_remediation.sql` — `three_way_match_allocations` & audit cursor index
+- `021_three_way_match_hardening.sql` — SKU/unit/price/tax/PO/cancelled-PO/line-qty enforcement & `request_id` idempotency
+- `022_three_way_match_invoice_integrity.sql` — authoritative `invoice_line_id` validation, price/tax forgery rejection, header-only & blank-SKU rejection, and atomic unlinked-invoice PO binding
+
+See [RELEASE_MANIFEST.md](RELEASE_MANIFEST.md) for paired `*_rollback.sql` scripts.
+
+- Forward migrations (`019`–`022`) are **once-only** unless explicitly rolled back first; rollback scripts refuse execution when durable history exists.
+- After applying migrations via `psql`, run `NOTIFY pgrst, 'reload schema';` (or restart PostgREST) so new RPCs and tables are exposed immediately.
+- Never run `supabase db reset` against persistent environments with user data.
 
 ---
 
-## Contributing & License
+## 6. Guided Judge Demo Instructions (No Signup Required)
 
-Pull requests are welcome on `main` (keep `npm run lint`, `npm run typecheck`, `npm test`, and `npm run build` green). Licensed under the [MIT License](LICENSE).
+1. Open `/login` and click **Launch Isolated Demo** (creates an isolated anonymous Supabase Auth session with `is_anonymous = true` and seeds synthetic `Sahyadri Auto Components Pvt. Ltd.` records). No shared password is required, and demo sessions never call live Groq or Brevo APIs.
+2. **Dashboard:** Inspect `₹36,00,000` active outstanding (`₹1,50,000` paid, `₹0` overdue at demo anchor `2027-03-23`) and `₹3,02,016` protected tax shield at the default `₹13,00,000` budget.
+3. **Purchase Orders & Durable 3-Way Match (`Tax Optimizer → Decision Desk`):** Record `10` accepted units on `PO-2027-0101`, commit a `6`-unit `Partially Matched` allocation against `APX-2027-0118` (`DIE-8840`), verify over-allocation (`+5 > 4 remaining`) is rejected, and reload the browser to confirm the `v1 · decision-v3` row persists in PostgreSQL.
+4. **Partial Payment & Reversal (`Invoices → APX-2027-0118 → Payments`):** Record a partial payment (e.g. `₹2,00,000`), verify remaining drops to `₹10,00,000`, then click **Reverse** to restore `₹12,00,000` while preserving the `Reversed` history row.
+5. **Budget Optimization:** Increase `Available Cash Before 31 Mar 2027` from `₹13,00,000` to `₹18,50,000` and inspect updated `Pay Now` / `Unfunded Risk` recommendations.
+6. **Grounded Copilot & Exports:** Click **AI Financial Copilot** (`[data-testid="nav-ai-copilot"]`), ask `"What is my total active outstanding balance?"` (returns exact `₹36,00,000` tagged `Demo Simulation` with statutory citation), search `workspace_audit` for `three_way_match_allocations`, and download the formula-safe Reconciliation Pack CSV.
+7. Click **Reset Demo Data** anytime to reset only your own sandbox workspace.
+
+---
+
+## 7. Engineering Verification & Reproducible Benchmarks
+
+```bash
+npm run format:check                 # Prettier check (PASS, exit 0)
+npm run typecheck                    # tsc --noEmit (PASS, exit 0)
+npm run lint                         # ESLint (PASS, exit 0, 0 warnings)
+npm test                             # 223/223 unique tests, 58 suites (PASS, exit 0)
+node scripts/check-release-files.mjs # Manifest + CI check (22/22 migrations, 18/18 pgTAP suites)
+node scripts/check-tap.mjs           # Strict TAP validator used in GitHub Actions CI
+npm run build                        # Production Next.js build (13/13 routes)
+```
+
+Measured engineering evidence (2026-12-31, unique counts — repeated rollback runs are reported separately, not double-counted):
+- **PostgreSQL 17.12 (fresh `001`–`022`):** **`18/18` pgTAP suites (`275/275` unique assertions)** passed pure TAP (`malformedLines=0`) via `scripts/check-tap.mjs`. Post-rollback (`022` → `009` → `022`) regression passed **`14/14` suites (`159/159` assertions)**. Upgrade test from populated `001`–`006` → `022` matched exactly (`6|3761800.00`).
+- **2-connection concurrency (`5/5` PASS):** payment overpayment (`6000.00` committed), GRN qty ceiling (`40.0000`), invoice-line qty ceiling (`30.0000`), conflicting unlinked-invoice PO binding (`1` row), and concurrent `request_id` replay (identical UUID, `1` row).
+- **Persistent local DB (`supabase_db_arthnex-supabase-test`):** Backed up (`.sql` + `.dump`, verified `pg_restore`), `004`–`006` reconciled after verifying all objects, `007`–`022` applied cleanly (`22` migrations, `18` public tables, `22` invoices = `₹1,60,00,320.00` preserved untouched), PostgREST schema cache reloaded.
+- **0/1 Knapsack optimizer benchmark (synthetic seeded instances, `solveZeroOneKnapsack`):**
+  - Exact branch-and-bound vs brute-force: `n=8` gap `₹0.00` (`₹4,70,113.07`), `n=12` gap `₹0.00` (`₹5,89,686.24`, `0.30ms`), `n=16` gap `₹0.01` (`₹9,79,991.59` vs `₹9,79,991.60` epsilon tie-break tolerance, `2.02ms`).
+  - Scaled DP fallback (`n > 25`, deterministic heuristic — not guaranteed globally optimal): `n=30` feasible & repeatable (`9.17ms`), `n=50` feasible & repeatable (`2.77ms`), `n=100` feasible & repeatable (`2.80ms`).
+- **AI fact-validation & historical accuracy:** `resolveHistoricalInvoiceStatus()` prevents contradictory status/balance outputs across exports, Dashboard, and Copilot; future payments are excluded from default interest projections unless explicitly enabled; **live Groq/Gemini inference: `NOT RUN`**.
+- **Dependency & secret scans:** `npm audit --audit-level=high` exits `0` (`0` critical, `0` high, `2` moderate dev-only advisories under `@typescript-eslint`); supplementary regex secret scan found `0` secrets (`gitleaks` runs SHA-pinned in GitHub Actions; not installed locally).
+
+---
+
+## 8. Limitations, Disclaimers & License
+
+- **No government API / OCR integration:** Udyam/GST/MCA verification requires manual portal confirmation; scanned image PDFs require external OCR.
+- **Original document storage:** Only extracted excerpts and SHA-256 fingerprints are retained locally; a hash does not prove the original file is stored.
+- **External providers:** Live Groq, Gemini, Brevo, and hosted Supabase remain separately authorized and unverified in this run.
+- **Cron SLA:** `vercel.json` schedules daily cron jobs only (sub-daily retries require Vercel Pro or an external scheduler).
+- **License & Attribution:** [MIT License](LICENSE) — original baseline (`3f51bba`..`3a113cd`) **Copyright (c) 2026 Sahil Gunjite** (preserved per MIT License requirements). Subsequent security remediation, migrations `003`–`022`, Decision Desk, durable three-way matching, verification suites, and public release packaging maintained by **Aniruddha Raghunath Awate** (`anuawate565-Ani`).
+- **Target Public Repository:** `https://github.com/anuawate565-Ani/ArthaNex` *(publication pending owner push)*

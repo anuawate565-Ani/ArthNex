@@ -1,5 +1,5 @@
 import { getSupabaseClient } from "./supabaseClient";
-import type { Company, Invoice, RbiBankRate } from "./types";
+import type { Company, Invoice, PurchaseOrder, RbiBankRate } from "./types";
 
 export const DEMO_COMPANY_ID = "00000000-0000-0000-0000-000000000001";
 
@@ -61,21 +61,29 @@ export async function resetJudgeSandboxWorkspace(): Promise<string> {
 export async function loadWorkspaceSnapshot(companyId: string): Promise<{
   company: Company;
   invoices: Invoice[];
+  purchaseOrders: PurchaseOrder[];
   rbiRates: RbiBankRate[];
 }> {
   const supabase = getSupabaseClient();
 
-  const [compRes, invRes, ratesRes] = await Promise.all([
+  const [compRes, invRes, poRes, ratesRes] = await Promise.all([
     supabase.from("companies").select("*").eq("id", companyId).maybeSingle(),
     supabase
       .from("invoices")
-      .select("*, vendor:vendors(*), defect_objections(*)")
+      .select(
+        "*, vendor:vendors(*), defect_objections(*), line_items:invoice_line_items(*), payments:invoice_payments(*), audit_events:invoice_audit_events(*), evidence:invoice_evidence(*), discrepancies:invoice_discrepancies(*)"
+      )
       .eq("company_id", companyId)
       .order("final_statutory_payment_deadline", {
         ascending: true,
         nullsFirst: false,
       })
       .order("created_at", { ascending: true }),
+    supabase
+      .from("purchase_orders")
+      .select("*, vendor:vendors(*), line_items:po_line_items(*)")
+      .eq("company_id", companyId)
+      .order("po_date", { ascending: false }),
     supabase
       .from("rbi_bank_rates")
       .select("*")
@@ -88,6 +96,9 @@ export async function loadWorkspaceSnapshot(companyId: string): Promise<{
   if (invRes.error) {
     throw new Error(invRes.error.message);
   }
+  if (poRes.error) {
+    throw new Error(poRes.error.message);
+  }
   if (ratesRes.error) {
     throw new Error(ratesRes.error.message);
   }
@@ -95,6 +106,7 @@ export async function loadWorkspaceSnapshot(companyId: string): Promise<{
   return {
     company: compRes.data as Company,
     invoices: (invRes.data ?? []) as Invoice[],
+    purchaseOrders: (poRes.data ?? []) as PurchaseOrder[],
     rbiRates: (ratesRes.data ?? []) as RbiBankRate[],
   };
 }

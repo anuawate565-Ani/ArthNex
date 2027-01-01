@@ -44,15 +44,15 @@ export function TaxSimulatorDrawer({
       role="dialog"
       aria-modal="true"
       aria-label="March 31 Cash-vs-Tax Arbitrage Simulator"
-      className="fixed inset-0 z-50 flex justify-end bg-[#162038]/40 backdrop-blur-[1px]"
+      className="fixed inset-0 z-50 flex justify-end bg-[#040714]/75 backdrop-blur-sm"
     >
-      <div className="flex h-full w-full max-w-4xl flex-col bg-[#F5F7FB] shadow-2xl">
-        <div className="flex items-center justify-between gap-2 border-b border-[#E8EEF5] bg-white px-4 py-3.5 sm:px-6 sm:py-4">
+      <div className="flex h-full w-full max-w-4xl flex-col border-l border-white/10 bg-[#060918] text-white shadow-2xl">
+        <div className="flex items-center justify-between gap-2 border-b border-white/10 bg-[#080C21] px-4 py-3.5 sm:px-6 sm:py-4">
           <div>
-            <h3 className="text-lg font-bold text-[#111827]">
+            <h3 className="text-lg font-bold text-white">
               March 31 Cash-vs-Tax Arbitrage Simulator
             </h3>
-            <p className="text-xs text-[#6B7280]">
+            <p className="text-xs text-[#94A3B8]">
               Slide your available cash to see the optimal 0/1 Knapsack payment plan.
             </p>
           </div>
@@ -60,7 +60,7 @@ export function TaxSimulatorDrawer({
             type="button"
             onClick={onClose}
             aria-label="Close simulator drawer"
-            className="cursor-pointer rounded-xl p-1.5 text-[#6B7280] hover:bg-[#F5F7FB] hover:text-[#111827]"
+            className="cursor-pointer rounded-xl p-1.5 text-[#94A3B8] hover:bg-white/10 hover:text-white"
           >
             <X className="h-5 w-5" />
           </button>

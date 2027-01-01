@@ -5,10 +5,73 @@
 
 const buckets = new Map<string, number[]>();
 
+/**
+ * Shared rate-limit result contract.
+ * NOTE: `checkRateLimit()` below is an IN-MEMORY development/test fallback ONLY.
+ * Serverless deployments MUST pass the PostgreSQL-backed distributed limiter
+ * (`check_distributed_rate_limit` RPC from migration 012).
+ */
 export interface RateLimitResult {
   allowed: boolean;
   remaining: number;
   retryAfterSeconds: number;
+  unavailable?: boolean;
+}
+
+export type AsyncRateLimiter = (params: {
+  key: string;
+  maxRequests: number;
+  windowMs: number;
+  nowMs?: number;
+}) => Promise<RateLimitResult>;
+
+const VALID_IP_REGEX = /^[0-9a-fA-F:.]{2,45}$/;
+
+function sanitizeIpCandidate(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const first = raw.split(",")[0]?.trim();
+  if (!first || first.length > 45) return null;
+  return VALID_IP_REGEX.test(first) ? first : null;
+}
+
+/**
+ * Extracts client IP trusting ONLY platform-verified headers in production (B3).
+ * - On Vercel / production, `x-vercel-forwarded-for` is overwritten at the edge
+ *   and cannot be spoofed by clients. Alternate headers (`cf-connecting-ip`,
+ *   `x-real-ip`) are trusted ONLY when explicitly opted in via
+ *   `TRUSTED_PROXY_HEADER`. Arbitrary client-supplied `x-forwarded-for` is
+ *   NEVER trusted in production.
+ * - When no trustworthy header is present in production, returns a shared
+ *   conservative bucket key `"unknown_untrusted"` so rate limiting still applies
+ *   and is never bypassed.
+ */
+export function getClientIp(req: Request): string {
+  const isProd = process.env.NODE_ENV === "production";
+  const trustedHeader = process.env.TRUSTED_PROXY_HEADER?.trim().toLowerCase();
+
+  const vercelIp = sanitizeIpCandidate(req.headers.get("x-vercel-forwarded-for"));
+  if (vercelIp) return vercelIp;
+
+  if (trustedHeader === "cf-connecting-ip") {
+    const cfIp = sanitizeIpCandidate(req.headers.get("cf-connecting-ip"));
+    if (cfIp) return cfIp;
+  } else if (trustedHeader === "x-real-ip") {
+    const realIp = sanitizeIpCandidate(req.headers.get("x-real-ip"));
+    if (realIp) return realIp;
+  }
+
+  if (isProd) {
+    return "unknown_untrusted";
+  }
+
+  // Non-production local dev / test convenience fallback only
+  const cfIp = sanitizeIpCandidate(req.headers.get("cf-connecting-ip"));
+  if (cfIp) return cfIp;
+  const realIp = sanitizeIpCandidate(req.headers.get("x-real-ip"));
+  if (realIp) return realIp;
+  const devFwd = sanitizeIpCandidate(req.headers.get("x-forwarded-for"));
+  if (devFwd) return devFwd;
+  return "local";
 }
 
 export function checkRateLimit(params: {
@@ -62,20 +125,6 @@ export function checkRateLimit(params: {
 
 export function resetRateLimitStore(): void {
   buckets.clear();
-}
-
-export function getClientIp(req: Request): string {
-  const vercelFwd = req.headers.get("x-vercel-forwarded-for");
-  if (vercelFwd) {
-    const first = vercelFwd.split(",")[0]?.trim();
-    if (first) return first;
-  }
-  const fwd = req.headers.get("x-forwarded-for");
-  if (fwd) {
-    const first = fwd.split(",")[0]?.trim();
-    if (first) return first;
-  }
-  return req.headers.get("x-real-ip")?.trim() || "local";
 }
 
 export function stripControlChars(input: string): string {
