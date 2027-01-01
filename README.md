@@ -7,10 +7,10 @@
 **Open-source payment decision-support for Indian businesses.** ArthNex helps finance teams decide which supplier invoices to prioritize when cash is limited, using statutory deadlines, mathematical optimization, reconciliation and an evidence-backed AI Copilot.
 
 <p align="center">
-  <a href="https://arthnex-bay.vercel.app"><img src="assets/readme/badge-live-demo.svg" alt="Open live demo"></a>
-  <a href="https://youtu.be/Lr9TPFR8jeo"><img src="assets/readme/badge-walkthrough.svg" alt="Watch the 2 minute 51 second walkthrough"></a>
-  <a href="https://github.com/anuawate565-Ani/ArthNex/actions/runs/53128201759"><img src="assets/readme/badge-ci-tests.svg" alt="View passing GitHub Actions run"></a>
-  <a href="LICENSE"><img src="assets/readme/badge-license.svg" alt="Read MIT license"></a>
+  <a href="https://arthnex-bay.vercel.app"><img src="assets/readme/badge-live-demo.svg" alt="Open live demo" width="119" height="34"></a>&nbsp;
+  <a href="https://youtu.be/Lr9TPFR8jeo"><img src="assets/readme/badge-walkthrough.svg" alt="Watch the 2 minute 51 second walkthrough" width="167" height="34"></a>&nbsp;
+  <a href="https://github.com/anuawate565-Ani/ArthNex/actions/runs/53128201759"><img src="assets/readme/badge-ci-tests.svg" alt="View passing GitHub Actions run" width="142" height="34"></a>&nbsp;
+  <a href="LICENSE"><img src="assets/readme/badge-license.svg" alt="Read MIT license" width="123" height="34"></a>
 </p>
 
 | Tests | Database migrations | pgTAP suites | CI jobs |
